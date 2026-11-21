@@ -1043,7 +1043,7 @@ impl IaxPeer {
             if frame.header.frame_type == 1 && text.is_empty() && !self.service.active {
                 return Err(DialError::InvalidOptions);
             }
-            if matches!(frame.header.frame_type, 1 | 4 | 6 | 7 | 10) {
+            if matches!(frame.header.frame_type, 1 | 4 | 6 | 7 | 10 | 12) {
                 // ACK credit is independent of the received frame's sequence.
                 // Validate identity first, and free sent slots before a reliable reply.
                 self.setup

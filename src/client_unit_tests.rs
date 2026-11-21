@@ -2683,3 +2683,141 @@ fn inbound_accept_and_answer_retransmit_until_their_cumulative_ack() {
 
 #[path = "client_protocol_progress_tests.rs"]
 mod protocol_progress;
+
+#[test]
+fn private_iax_acknowledges_dtmf_begin_and_delivers_only_the_completed_digit() {
+    use crate::client::{IaxPeerEvent, SourceDelivery, SourceTimeInput};
+    use crate::protocol::{IaxCommand, decode_iax_command, parse_full_frame_packet};
+
+    let remote = UdpSocket::bind("127.0.0.1:0").unwrap();
+    remote
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut peer = linked_peer(remote.local_addr().unwrap());
+    let local = SocketAddr::from(([127, 0, 0, 1], peer.local_addr().unwrap().port()));
+    let mut timing = SourceTimeInput {
+        host_clock_epoch: 17,
+        reference_now_ns: 5_000_000_000,
+        acknowledged_media_epoch: 0,
+    };
+    let first = peer
+        .poll_timed_private(&mut [], &mut [], timing, SourceDelivery::ServiceOnly)
+        .unwrap();
+    assert!(first.discontinuity);
+    timing.acknowledged_media_epoch = first.media_epoch;
+
+    // Asterisk sends one reliable, empty BEGIN and one reliable, empty END.
+    // Retransmission of either must receive its original acknowledgement.
+    // A peer that sends only an END must retain its original behavior.
+    for (kind, seq, repeated, expected) in [
+        (12, 1, false, IaxPeerEvent::None),
+        (12, 1, true, IaxPeerEvent::None),
+        (1, 2, false, IaxPeerEvent::Digit(b'5')),
+        (1, 2, true, IaxPeerEvent::None),
+        (1, 3, false, IaxPeerEvent::Digit(b'5')),
+    ] {
+        let header = FullFrameHeader {
+            source_call_number: peer.remote_call,
+            destination_call_number: peer.local_call,
+            retransmission: repeated,
+            timestamp: u32::from(seq) * 100,
+            outgoing_sequence: seq,
+            incoming_sequence: 1,
+            frame_type: kind,
+            subclass_is_log: false,
+            subclass: b'5',
+        };
+        remote
+            .send_to(&serialize_full_frame(&header, &[]).unwrap(), local)
+            .unwrap();
+        let delivered = peer
+            .poll_timed_private(
+                &mut [0.0; 160],
+                &mut [0; 1],
+                timing,
+                SourceDelivery::Deliver,
+            )
+            .expect("a valid private DTMF frame must stay on the linked control path");
+        assert_eq!(delivered.event, expected);
+        assert!(!delivered.discontinuity);
+        assert_eq!(delivered.source_start, 0);
+        assert!(delivered.born_ns.is_none());
+        let mut packet = [0; 128];
+        let (length, _) = remote.recv_from(&mut packet).unwrap();
+        let ack = parse_full_frame_packet(&packet[..length]).unwrap();
+        assert_eq!(
+            decode_iax_command(&ack.header).unwrap(),
+            Some(IaxCommand::Ack)
+        );
+        assert_eq!(ack.header.incoming_sequence, seq + 1);
+        assert_eq!(ack.header.source_call_number, peer.local_call);
+        assert_eq!(ack.header.destination_call_number, peer.remote_call);
+        assert!(ack.payload.is_empty());
+    }
+}
+
+#[test]
+fn malformed_dtmf_begin_cannot_consume_the_call_sequence() {
+    use crate::session::CallSetupError;
+
+    let remote = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut peer = linked_peer(remote.local_addr().unwrap());
+    let mut header = FullFrameHeader {
+        source_call_number: peer.remote_call,
+        destination_call_number: peer.local_call,
+        retransmission: false,
+        timestamp: 100,
+        outgoing_sequence: 1,
+        incoming_sequence: 1,
+        frame_type: 12,
+        subclass_is_log: false,
+        subclass: b'5',
+    };
+    let mut admit = |header: &FullFrameHeader, payload: &[u8]| {
+        peer.admit_event(&serialize_full_frame(header, payload).unwrap(), &mut [0; 1])
+    };
+    assert!(matches!(
+        admit(&header, &[0]),
+        Err(DialError::Protocol(CallSetupError::InvalidFrame))
+    ));
+    header.subclass = b'Z';
+    assert!(matches!(
+        admit(&header, &[]),
+        Err(DialError::Protocol(CallSetupError::InvalidDtmfDigit(_)))
+    ));
+    header.subclass = b'5';
+    header.subclass_is_log = true;
+    assert!(matches!(
+        admit(&header, &[]),
+        Err(DialError::Protocol(CallSetupError::InvalidFrame))
+    ));
+    header.subclass_is_log = false;
+    header.destination_call_number += 1;
+    assert!(matches!(
+        admit(&header, &[]),
+        Err(DialError::Protocol(
+            CallSetupError::WrongDestinationCall { .. }
+        ))
+    ));
+    header.destination_call_number -= 1;
+    header.source_call_number += 1;
+    assert!(matches!(
+        admit(&header, &[]),
+        Err(DialError::Protocol(CallSetupError::WrongSourceCall { .. }))
+    ));
+    header.source_call_number -= 1;
+    header.frame_type = 13;
+    assert!(matches!(
+        admit(&header, &[]),
+        Err(DialError::Voice(
+            crate::media::VoiceFrameError::NotVoiceFrame
+        ))
+    ));
+    header.frame_type = 1;
+    assert!(matches!(
+        admit(&header, &[]),
+        Ok(super::service::ReceivedEvent::Event(
+            super::IaxPeerEvent::Digit(b'5')
+        ))
+    ));
+}
