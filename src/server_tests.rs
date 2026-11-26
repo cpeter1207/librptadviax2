@@ -1325,7 +1325,8 @@ fn original_outgoing_deadline_cannot_be_renewed_after_the_actual_route_install()
             },
             &[],
             prepared.catalog.clone(),
-            Instant::now() - Duration::from_secs(1)
+            Instant::now() - Duration::from_secs(1),
+            None,
         ),
         Err(AccountError::Call(crate::client::DialError::Timeout))
     ));

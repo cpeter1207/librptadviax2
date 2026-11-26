@@ -15,6 +15,14 @@ symbols without a second cost/emergency-number policy.
 
 ## Configured provider accounts
 
+The optional `rptadv_iax2_provider_dial_descriptor_v1` capability starts a pending
+call on the account's existing listener and lets one control owner poll and
+cancel that exact attempt independently of other calls. A terminal poll consumes
+the token and transfers an answered peer on success. Cancellation needs a
+terminal poll before the listener or DSO can be released. The client/server ABI2
+descriptors, legacy synchronous call, and `librptadviax2.so.2` remain available
+unchanged.
+
 The optional server ABI2 tail adds `configure_accounts`, `register_account`,
 `poll_accounts`, and `dial_provider_account`. Check `struct_size` through each
 required slot: the released 56-byte table prefix is unchanged; the complete table

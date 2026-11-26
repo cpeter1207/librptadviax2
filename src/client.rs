@@ -17,6 +17,7 @@ use std::{
     collections::VecDeque,
     io,
     net::{IpAddr, SocketAddr},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -944,10 +945,18 @@ impl IaxPeer {
         self.poll_transport_event(pcm, text)
     }
 
-    fn wait_answer(&mut self, deadline: Instant) -> Result<(), DialError> {
+    fn wait_answer(
+        &mut self,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(), DialError> {
         let mut pcm = [0.0; MAX_PACKET_SIZE];
         let mut text = [0; MAX_PACKET_SIZE];
         while Instant::now() < deadline {
+            if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
+                let _ = self.hangup();
+                return Err(DialError::Hangup);
+            }
             let event = self.poll_transport_event(&mut pcm, &mut text)?;
             if self.answered {
                 return Ok(());
@@ -1557,7 +1566,7 @@ pub(crate) fn dial_new(
     elements: &[InformationElement<'_>],
     catalog: Option<std::sync::Arc<FormatCatalog>>,
 ) -> Result<IaxPeer, DialError> {
-    dial_new_transport(options, elements, catalog, None, |_| Ok(()))
+    dial_new_transport(options, elements, catalog, None, None, |_| Ok(()))
 }
 
 pub(crate) fn dial_new_transport(
@@ -1565,6 +1574,7 @@ pub(crate) fn dial_new_transport(
     elements: &[InformationElement<'_>],
     catalog: Option<std::sync::Arc<FormatCatalog>>,
     shared: Option<SharedDial>,
+    cancelled: Option<&AtomicBool>,
     mut promote: impl FnMut(u16) -> Result<(), DialError>,
 ) -> Result<IaxPeer, DialError> {
     let started = Instant::now();
@@ -1633,6 +1643,9 @@ pub(crate) fn dial_new_transport(
     let mut setup =
         OutboundCallSetup::new(options.local_call, 0, &elements).map_err(DialError::Protocol)?;
     let mut pending_packet = setup.initial_packet().to_vec();
+    if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
+        return Err(DialError::Hangup);
+    }
     send_setup(&endpoint, &pending_packet)?;
 
     let mut retry_interval = INITIAL_RETRY;
@@ -1641,6 +1654,13 @@ pub(crate) fn dial_new_transport(
     let mut acknowledged = false;
     let mut packet = [0_u8; MAX_PACKET_SIZE];
     while Instant::now() < deadline {
+        if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
+            let timestamp = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+            if let Some(packet) = setup.cancel_pending(timestamp) {
+                let _ = send_setup(&endpoint, &packet);
+            }
+            return Err(DialError::Hangup);
+        }
         if let Some(owner) = &provider_ownership {
             owner
                 .check()
@@ -1729,7 +1749,7 @@ pub(crate) fn dial_new_transport(
                     playout: None,
                     poll_failure_reported: false,
                 };
-                peer.wait_answer(deadline)?;
+                peer.wait_answer(deadline, cancelled)?;
                 return Ok(peer);
             }
             OutboundSetupResponse::Rejected { acknowledgement } => {

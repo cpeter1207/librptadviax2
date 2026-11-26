@@ -775,6 +775,18 @@ impl OutboundCallSetup {
         if self.state != State::Linked {
             return Err(CallSetupError::CallFinished);
         }
+        self.hangup_packet(timestamp_ms)
+    }
+
+    /// Cancel setup after a peer has disclosed its call number.
+    pub(crate) fn cancel_pending(&mut self, timestamp_ms: u32) -> Option<Vec<u8>> {
+        if !matches!(self.state, State::AwaitingResponse | State::AwaitingAccept) {
+            return None;
+        }
+        self.hangup_packet(timestamp_ms).ok()
+    }
+
+    fn hangup_packet(&mut self, timestamp_ms: u32) -> Result<Vec<u8>, CallSetupError> {
         let remote_call = self.remote_call.ok_or(CallSetupError::CallFinished)?;
         let packet = serialize_full_frame(
             &self.outgoing_header(

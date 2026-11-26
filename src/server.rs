@@ -223,7 +223,11 @@ impl PreparedRoute {
         elements: &[crate::information_elements::InformationElement<'_>],
         catalog: Arc<crate::formats::FormatCatalog>,
         deadline: Instant,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<IaxPeer, AccountError> {
+        if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
+            return Err(AccountError::Retired);
+        }
         self.install(deadline)?;
         let control = self.control.clone().ok_or(AccountError::AsyncRequired)?;
         let shared = crate::client::SharedDial {
@@ -242,6 +246,7 @@ impl PreparedRoute {
             elements,
             Some(catalog),
             Some(shared),
+            cancelled,
             |remote_call| {
                 control
                     .promote(

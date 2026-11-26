@@ -1060,5 +1060,138 @@ fn exact_outgoing_account_retirement_at_final_publication_never_transfers_the_an
     );
 }
 
+#[test]
+fn asynchronous_provider_dial_cancels_only_the_held_call() {
+    use crate::protocol::{
+        FullFrameHeader, IaxCommand, decode_iax_command, parse_full_frame_packet,
+        serialize_full_frame,
+    };
+    use std::{thread, time::Instant};
+
+    let fixture = Fixture::new();
+    assert_eq!(
+        unsafe { server_enable_async(fixture.handle, crate::provider_tests::runtime()) },
+        0
+    );
+    let socket = &fixture._remote;
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let receive = || {
+        let mut bytes = [0; 2048];
+        let (length, source) = socket.recv_from(&mut bytes).unwrap();
+        let frame = parse_full_frame_packet(&bytes[..length]).unwrap();
+        (frame.header, source)
+    };
+    let send = |local, remote, source, sequence, kind, subclass, payload: &[u8]| {
+        let bytes = serialize_full_frame(
+            &FullFrameHeader {
+                source_call_number: remote,
+                destination_call_number: local,
+                retransmission: false,
+                timestamp: u32::from(sequence),
+                outgoing_sequence: sequence,
+                incoming_sequence: 1,
+                frame_type: kind,
+                subclass,
+                subclass_is_log: false,
+            },
+            payload,
+        )
+        .unwrap();
+        socket.send_to(&bytes, source).unwrap();
+    };
+    let ops = unsafe { &*rptadv_iax2_provider_dial_descriptor_v1() };
+    let begin = || {
+        let options = rptadv_iax2_provider_dial_options_v1 {
+            struct_size: size_of::<rptadv_iax2_provider_dial_options_v1>() as u32,
+            abi_version: 1,
+            generation: 7,
+            account: rptadv_iax2_bytes_v1::view("provider-one"),
+            destination: rptadv_iax2_bytes_v1::view("999"),
+            caller_number: rptadv_iax2_bytes_v1::view(""),
+            caller_name: rptadv_iax2_bytes_v1::view(""),
+            context: rptadv_iax2_bytes_v1::view(""),
+            timeout_ms: 8000,
+            reserved: 0,
+        };
+        let mut token = ptr::null_mut();
+        assert_eq!(
+            unsafe { ops.begin.unwrap()(fixture.handle, &options, &mut token) },
+            0
+        );
+        let (new, source) = receive();
+        assert_eq!(decode_iax_command(&new), Ok(Some(IaxCommand::New)));
+        (token, new.source_call_number, source)
+    };
+    let poll = |token| {
+        let mut receipt = rptadv_iax2_provider_call_receipt_v1 {
+            struct_size: size_of::<rptadv_iax2_provider_call_receipt_v1>() as u32,
+            ..Default::default()
+        };
+        let mut peer = ptr::null_mut();
+        let result = unsafe { ops.poll.unwrap()(token, &mut peer, &mut receipt) };
+        (result, peer, receipt)
+    };
+    let finish = |token| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let result = poll(token);
+            if result.0 != 1 {
+                break result;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    let (first, held, source) = begin();
+    send(held, 77, source, 0, 6, 7, &[9, 4, 0, 0, 0, 4]);
+    let (ack, _) = receive();
+    assert_eq!(decode_iax_command(&ack), Ok(Some(IaxCommand::Ack)));
+    let mut short = rptadv_iax2_provider_call_receipt_v1 {
+        struct_size: 4,
+        ..Default::default()
+    };
+    let mut wrong_peer = ptr::dangling_mut::<c_void>();
+    assert_eq!(
+        unsafe { ops.poll.unwrap()(first, &mut wrong_peer, &mut short) },
+        -1
+    );
+    assert!(wrong_peer.is_null());
+    assert_eq!(poll(first).0, 1);
+
+    let (second, answering, second_source) = begin();
+    assert_eq!(source, second_source);
+    assert_ne!(held, answering);
+    send(answering, 78, source, 0, 6, 7, &[9, 4, 0, 0, 0, 4]);
+    let (ack, _) = receive();
+    assert_eq!(decode_iax_command(&ack), Ok(Some(IaxCommand::Ack)));
+    send(answering, 78, source, 1, 4, 4, &[]);
+    let (ack, _) = receive();
+    assert_eq!(decode_iax_command(&ack), Ok(Some(IaxCommand::Ack)));
+    assert_eq!(poll(first).0, 1);
+    let (status, peer, receipt) = finish(second);
+    assert_eq!(status, 0);
+    assert_eq!(receipt.local_call, answering);
+    assert!(!peer.is_null());
+
+    unsafe { ops.cancel.unwrap()(first) };
+    let (hangup, _) = receive();
+    assert_eq!(decode_iax_command(&hangup), Ok(Some(IaxCommand::Hangup)));
+    assert_eq!(hangup.source_call_number, held);
+    assert_eq!(hangup.destination_call_number, 77);
+    let (status, cancelled, receipt) = finish(first);
+    assert_eq!(status, -6);
+    assert!(cancelled.is_null());
+    assert_eq!(receipt.call_generation, 0);
+    assert_eq!(unsafe { send_digit(peer, b'7') }, 0);
+    let (digit, _) = receive();
+    assert_eq!(digit.source_call_number, answering);
+    assert_eq!(digit.destination_call_number, 78);
+    assert_eq!((digit.frame_type, digit.subclass), (1, b'7'));
+    unsafe { destroy(peer) };
+}
+
 #[path = "configuration_ffi_tests.rs"]
 mod configuration;

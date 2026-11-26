@@ -588,6 +588,29 @@ struct rptadv_iax2_server_descriptor_v2 {
 /** Borrow the immutable listener table while this shared library remains loaded. */
 const struct rptadv_iax2_server_descriptor_v2 *rptadv_iax2_server_descriptor_v2(void);
 
+/** Optional ABI1 configured-account origination on the registered listener's source socket.
+ * A single control owner serializes each token's poll/cancel calls. The listener and
+ * library must outlive all its tokens. No call operation belongs on the audio path. */
+struct rptadv_iax2_provider_dial_descriptor_v1 {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint8_t capability[16];
+    /** Copy the request, reserve its route and return a unique token, or return an error.
+     * Does not wait for network setup or answer. Requires async server_enable. */
+    int32_t (*begin)(void *listener, const struct rptadv_iax2_provider_dial_options_v1 *options,
+        void **token);
+    /** Return 1 while pending. With valid output pointers, consume the token on 0
+     * (answered with ownership of the returned peer) or any negative terminal error.
+     * A malformed output pointer or size returns -1 without consuming a live token. */
+    int32_t (*poll)(void *token, void **peer, struct rptadv_iax2_provider_call_receipt_v1 *receipt);
+    /** Cancel only this pending operation. No wait and no token transfer. Continue
+     * polling until terminal, even after listener or account retirement. */
+    void (*cancel)(void *token);
+};
+
+/** Borrow this optional immutable table while its shared library remains loaded. */
+const struct rptadv_iax2_provider_dial_descriptor_v1 *rptadv_iax2_provider_dial_descriptor_v1(void);
+
 #ifdef __cplusplus
 }
 #endif

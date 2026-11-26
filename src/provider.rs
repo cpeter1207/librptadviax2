@@ -17,7 +17,7 @@ use crate::{
 use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -256,6 +256,14 @@ pub struct PreparedDial {
 impl PreparedDial {
     /// Run once through the common NEW/CALLTOKEN/MD5/ACCEPT/ANSWER implementation.
     pub fn run(&mut self) -> Result<ProviderCall, AccountError> {
+        self.run_cancellable(None)
+    }
+
+    /// Advance this exact route and stop its setup when the caller cancels it.
+    pub(crate) fn run_cancellable(
+        &mut self,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<ProviderCall, AccountError> {
         if self.started {
             return Err(AccountError::InvalidOptions);
         }
@@ -300,6 +308,7 @@ impl PreparedDial {
             &elements,
             self.catalog.clone(),
             deadline,
+            cancelled,
         )?;
         let metadata = ProviderCallMetadata {
             account: self.account.config.id.clone(),
