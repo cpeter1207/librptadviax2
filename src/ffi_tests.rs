@@ -613,7 +613,48 @@ fn establish() -> (*mut c_void, UdpSocket, SocketAddr) {
     establish_profile(ProfileId::G711Mu)
 }
 
-fn establish_profile(profile: ProfileId) -> (*mut c_void, UdpSocket, SocketAddr) {
+pub(crate) type SetOrdinaryJitter = unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32;
+
+pub(crate) unsafe fn optional_ordinary_jitter_setter(
+    api: *const crate::async_ffi::AsyncDescriptor,
+) -> Option<SetOrdinaryJitter> {
+    use crate::async_ffi::AsyncDescriptor;
+    use std::mem::offset_of;
+
+    assert!(!api.is_null());
+    let [size, version] = unsafe { api.cast::<[u32; 2]>().read_unaligned() };
+    assert!(size >= 104);
+    assert_eq!(version, 1);
+    let capability = unsafe { api.cast::<u8>().add(8).cast::<[u8; 16]>().read_unaligned() };
+    assert_eq!(capability, *b"rptadv.iaxasync\0");
+    assert_eq!(offset_of!(AsyncDescriptor, peer_configure_jitter), 64);
+    assert_eq!(
+        offset_of!(AsyncDescriptor, peer_configure_private_jitter),
+        104
+    );
+    let legacy_end = offset_of!(AsyncDescriptor, peer_set_private_jitter)
+        + size_of::<Option<SetOrdinaryJitter>>();
+    assert_eq!(legacy_end, 120);
+    assert_eq!(
+        offset_of!(AsyncDescriptor, peer_set_ordinary_jitter),
+        legacy_end
+    );
+    assert_eq!(
+        size_of::<AsyncDescriptor>(),
+        legacy_end + size_of::<Option<SetOrdinaryJitter>>()
+    );
+    if (size as usize) < legacy_end + size_of::<Option<SetOrdinaryJitter>>() {
+        return None;
+    }
+    unsafe {
+        api.cast::<u8>()
+            .add(legacy_end)
+            .cast::<Option<SetOrdinaryJitter>>()
+            .read_unaligned()
+    }
+}
+
+pub(crate) fn establish_profile(profile: ProfileId) -> (*mut c_void, UdpSocket, SocketAddr) {
     establish_kind(profile, false)
 }
 

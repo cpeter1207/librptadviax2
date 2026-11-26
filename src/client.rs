@@ -547,6 +547,18 @@ impl IaxPeer {
             .set_delays(delays_ms)
     }
 
+    /// Edit the existing ordinary playout on its exclusive owner.
+    pub(crate) fn set_ordinary_jitter(&mut self, delays_ms: [u32; 3]) -> Result<(), DialError> {
+        self.ensure_provider_live()?;
+        if self.provider_ownership.is_some() || self.service.active || !self.setup.is_linked() {
+            return Err(DialError::InvalidOptions);
+        }
+        self.playout
+            .as_mut()
+            .ok_or(DialError::InvalidOptions)?
+            .set_delays(delays_ms)
+    }
+
     /// Prepare one queue-backed receive owner before its retained callback starts.
     /// Dedicated sockets transfer receive ownership to the returned async pump.
     pub(crate) fn prepare_async_ingress(

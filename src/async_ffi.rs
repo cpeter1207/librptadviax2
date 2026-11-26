@@ -50,6 +50,8 @@ pub struct AsyncDescriptor {
         unsafe extern "C" fn(*mut c_void, *const c_void, u32, u32, u32) -> i32,
     /// Optional existing-context update on the private peer's serial owner.
     pub peer_set_private_jitter: unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32,
+    /// Optional delay update on the configured ordinary peer's exclusive owner.
+    pub peer_set_ordinary_jitter: unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32,
 }
 
 static API: AsyncDescriptor = AsyncDescriptor {
@@ -68,6 +70,7 @@ static API: AsyncDescriptor = AsyncDescriptor {
     peer_set_deadline,
     peer_configure_private_jitter,
     peer_set_private_jitter,
+    peer_set_ordinary_jitter,
 };
 
 /// Return the immutable optional table. Retain this DSO through every detach.
@@ -247,6 +250,19 @@ unsafe extern "C" fn peer_set_private_jitter(
         return -1;
     };
     peer.set_private_jitter([minimum_ms, initial_ms, maximum_ms])
+        .map_or(-1, |()| 0)
+}
+
+unsafe extern "C" fn peer_set_ordinary_jitter(
+    peer: *mut c_void,
+    minimum_ms: u32,
+    initial_ms: u32,
+    maximum_ms: u32,
+) -> i32 {
+    let Some(peer) = (unsafe { peer.cast::<IaxPeer>().as_mut() }) else {
+        return -1;
+    };
+    peer.set_ordinary_jitter([minimum_ms, initial_ms, maximum_ms])
         .map_or(-1, |()| 0)
 }
 

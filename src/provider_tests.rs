@@ -410,6 +410,12 @@ fn exercise_registered_dial(policy: Option<[u32; 3]>) {
         } else {
             unsafe { peer.configure_jitter(jitter.descriptor()) }.unwrap();
         }
+        if let Some(set_ordinary) =
+            unsafe { crate::ffi::tests::optional_ordinary_jitter_setter(api) }
+        {
+            let raw = std::ptr::from_mut(&mut peer).cast();
+            assert_eq!(unsafe { set_ordinary(raw, 20, 40, 100) }, -1);
+        }
         // This fixture advertises exactly the old neutral prefix: the original
         // tuple is valid, while an actual change must preserve that context.
         assert!(peer.set_private_jitter([minimum, initial, maximum]).is_ok());

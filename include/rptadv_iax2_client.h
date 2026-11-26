@@ -116,6 +116,18 @@ struct rptadv_iax2_async_descriptor_v1 {
      * The new initial delay applies at the next genuine priming epoch. */
     int32_t (*peer_set_private_jitter)(void *peer, uint32_t minimum_ms,
                                        uint32_t initial_ms, uint32_t maximum_ms);
+    /** Optional ordinary-peer suffix. Check struct_size through this pointer
+     * and check the pointer before use. Update configured jitter on the exclusive
+     * ordinary owner, before attachment or in the serialized attached callback.
+     * To select the first playout policy, call after peer_configure_jitter and
+     * before polling, attaching or otherwise priming playout. Zero succeeds,
+     * including an identical tuple. Negative leaves the context unchanged on
+     * null, unconfigured, terminal, provider-owned, private-source, invalid
+     * bounds or an unsupported changed tuple. Preserve the existing context,
+     * queued media, codec/PLC state and source clock. An already primed owner
+     * uses the new initial delay at the next genuine priming. */
+    int32_t (*peer_set_ordinary_jitter)(void *peer, uint32_t minimum_ms,
+                                        uint32_t initial_ms, uint32_t maximum_ms);
 };
 
 /** Obtain optional async ABI 1; existing synchronous clients need not use it. */
