@@ -1,5 +1,5 @@
-//! Opt-in bounded phone PCM transmission; reliable protocol markers contain no PCM.
-use super::{DialError, IaxPeer};
+//! Opt-in bounded timed PCM transmission; reliable protocol markers contain no PCM.
+use super::{DialError, IaxPeer, MAX_PACKET_SIZE};
 use std::io;
 
 /// Immutable qualification retained with one prepared packet across every retry.
@@ -104,6 +104,47 @@ impl IaxPeer {
         Ok(EgressRetirement::Complete(self.egress.epoch))
     }
 
+    fn timed_egress_current(&self, time: EgressTime) -> Result<bool, DialError> {
+        self.ensure_provider_live()?;
+        if self.egress.failed || !self.egress.active || self.egress.pending {
+            return Err(DialError::InvalidOptions);
+        }
+        Ok(time.epoch == self.egress.epoch && !expired(self.elapsed_ms(), time.deadline_ms))
+    }
+
+    /// Send one nonempty packet using the negotiated codec's non-consuming inspector.
+    /// Real source coverage stays with the caller; packet_frames is decoded wire duration.
+    /// Private phone profile limits remain unchanged, and no idle PCM marker is accepted.
+    pub fn send_prepared_audio_timed_generic(
+        &mut self,
+        payload: &[u8],
+        packet_frames: u32,
+        timestamp_ms: u32,
+        time: EgressTime,
+    ) -> Result<TimedMediaSend, DialError> {
+        if !self.timed_egress_current(time)? {
+            return Ok(TimedMediaSend::Expired);
+        }
+        if payload.is_empty() || packet_frames == 0 || payload.len() > self.maximum_datagram() - 4 {
+            return Err(DialError::InvalidOptions);
+        }
+        self.validate_phone_payload(payload)?;
+        let frames = self
+            .codecs
+            .as_ref()
+            .ok_or(DialError::InvalidOptions)?
+            .decoder
+            .inspect(payload)
+            .map_err(DialError::Provider)?
+            .frames;
+        if frames != packet_frames {
+            return Err(DialError::InvalidOptions);
+        }
+        // Match the ordinary sender's legal-datagram bound with transient storage.
+        // No per-peer buffer, codec context, PCM history or transport owner is added.
+        self.send_timed_payload(payload, timestamp_ms, time, &mut [0; MAX_PACKET_SIZE])
+    }
+
     /// Send supported PCMU/PCMA8k20ms PCM only as an expiring Mini datagram.
     /// Reliable full Voice markers announce codec/timestamp, with ZERO PCM.
     /// Initial marker loss is ordinary media loss until its reliable retry.
@@ -114,11 +155,7 @@ impl IaxPeer {
         timestamp_ms: u32,
         time: EgressTime,
     ) -> Result<TimedMediaSend, DialError> {
-        self.ensure_provider_live()?;
-        if self.egress.failed || !self.egress.active || self.egress.pending {
-            return Err(DialError::InvalidOptions);
-        }
-        if time.epoch != self.egress.epoch || expired(self.elapsed_ms(), time.deadline_ms) {
+        if !self.timed_egress_current(time)? {
             return Ok(TimedMediaSend::Expired);
         }
         if !matches!(
@@ -132,10 +169,17 @@ impl IaxPeer {
         {
             return Err(DialError::InvalidOptions);
         }
-        // Completed retirement retained/reset its Stream. The catalog verifies
-        // G.711's8kHz clock; every byte is one valid sample. Exact160-byte/160-frame
-        // validation needs no compressed-codec inspection. The generic sender
-        // keeps its existing inspector for variable codecs and packet spans.
+        // Preserve the fixed profile's validation and small transient workspace.
+        self.send_timed_payload(payload, timestamp_ms, time, &mut [0; 164])
+    }
+
+    fn send_timed_payload(
+        &mut self,
+        payload: &[u8],
+        timestamp_ms: u32,
+        time: EgressTime,
+        scratch: &mut [u8],
+    ) -> Result<TimedMediaSend, DialError> {
         if self.pending_reliable.iter().any(|frame| !frame.sent) {
             return Ok(TimedMediaSend::WouldBlock);
         }
@@ -162,10 +206,10 @@ impl IaxPeer {
                 return Ok(TimedMediaSend::WouldBlock);
             }
         }
-        let mut packet = [0_u8; 164];
+        let packet = &mut scratch[..4 + payload.len()];
         packet[..2].copy_from_slice(&self.local_call.to_be_bytes());
         packet[2..4].copy_from_slice(&(timestamp_ms as u16).to_be_bytes());
-        packet[4..164].copy_from_slice(payload);
+        packet[4..].copy_from_slice(payload);
         #[cfg(test)]
         super::unit_tests::timed_egress_commit_checkpoint(self.remote, timestamp_ms);
         let commit = || {
@@ -174,7 +218,7 @@ impl IaxPeer {
             if expired(self.elapsed_ms(), time.deadline_ms) {
                 return Ok(TimedMediaSend::Expired);
             }
-            match self.endpoint.send_to(&packet[..164], self.remote) {
+            match self.endpoint.send_to(packet, self.remote) {
                 Ok(_) => {
                     self.send_stats
                         .datagrams

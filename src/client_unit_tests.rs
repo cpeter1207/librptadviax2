@@ -26,6 +26,7 @@ struct TimedCommitGate {
     reached: std::sync::mpsc::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
 }
+static TIMED_COMMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static TIMED_COMMIT_GATE: std::sync::Mutex<Option<TimedCommitGate>> = std::sync::Mutex::new(None);
 pub(super) fn timed_egress_commit_checkpoint(remote: SocketAddr, timestamp: u32) {
     let gate = {
@@ -2253,6 +2254,7 @@ fn timed_egress_wouldblock_retains_deadline_and_legacy_pcm_is_an_actual_ack_barr
 
 #[test]
 fn timed_mini_commit_rechecks_actual_expiry_and_ffi_reports_wouldblock_without_renewal() {
+    let _checkpoint_test = TIMED_COMMIT_TEST_LOCK.lock().unwrap();
     use super::{EgressRetirement, EgressTime, TimedMediaSend};
     let remote = UdpSocket::bind("127.0.0.1:0").unwrap();
     remote
@@ -2821,3 +2823,6 @@ fn malformed_dtmf_begin_cannot_consume_the_call_sequence() {
         ))
     ));
 }
+
+#[path = "client_egress_tests.rs"]
+mod generic_egress;

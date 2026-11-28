@@ -341,6 +341,19 @@ struct rptadv_iax2_client_descriptor_v2 {
      * egress state changes. This query alone does not grant timed-send custody.
      */
     uint64_t (*negotiated_format)(const void *peer);
+    /** Optional offset168/full176: nonempty packets for the negotiated ordinary
+     * codec, inspected without consuming decoder history. packet_frames must
+     * equal the inspected decoded duration; byte length is not a sample count.
+     * Uses the same retirement token, immutable deadline and statuses as the
+     * fixed sender. Reliable markers carry ZERO PCM; media remains Mini only.
+     * Empty/zero-frame packets are invalid. Private phone profiles stay fixed.
+     * Check this complete tail before advertising generic timed custody. The
+     * fixed160 operation and every previous field stay unchanged; descriptor ABI2
+     * and SONAME2 are retained. This tail is needed to distinguish generic
+     * framing from the fixed operation, not to renegotiate a connected peer.
+     */
+    int32_t (*send_prepared_audio_timed_generic)(void *peer, const uint8_t *bytes, size_t count,
+        uint32_t packet_frames, uint32_t timestamp_ms, const struct rptadv_iax2_timed_send_v1 *timing);
 };
 
 /**

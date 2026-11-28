@@ -35,7 +35,7 @@ fn server_account_operations_extend_the_released_table_prefix() {
         48
     );
     assert_eq!(descriptor.abi_version, 2);
-    assert_eq!(DESCRIPTOR.struct_size as usize, 168);
+    assert_eq!(DESCRIPTOR.struct_size as usize, 176);
     assert_eq!(size_of::<rptadv_iax2_server_options_v2>(), 64);
     assert!(descriptor.configure_accounts.is_some());
     assert!(descriptor.register_account.is_some());

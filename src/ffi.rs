@@ -300,6 +300,18 @@ pub struct rptadv_iax2_client_descriptor_v2 {
     /// Optional offset160/full168: immutable negotiated IAX format bit; NULL returns zero.
     /// Does not change polling, encoder, protocol, or egress ownership.
     pub negotiated_format: Option<unsafe extern "C" fn(*const c_void) -> u64>,
+    /// Optional offset168/full176: timed nonempty packets for the negotiated codec.
+    /// Same timing/status contract as the fixed sender; caller checks this complete tail.
+    pub send_prepared_audio_timed_generic: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const u8,
+            usize,
+            u32,
+            u32,
+            *const rptadv_iax2_timed_send_v1,
+        ) -> i32,
+    >,
 }
 
 /// Caller-owned options for a single UDP endpoint serving configured local nodes.
@@ -433,6 +445,7 @@ const DESCRIPTOR: rptadv_iax2_client_descriptor_v2 = rptadv_iax2_client_descript
     send_prepared_audio_timed: Some(send_prepared_audio_timed),
     retire_egress: Some(retire_egress),
     negotiated_format: Some(negotiated_format),
+    send_prepared_audio_timed_generic: Some(send_prepared_audio_timed_generic),
 };
 
 const SERVER_DESCRIPTOR: rptadv_iax2_server_descriptor_v2 = rptadv_iax2_server_descriptor_v2 {
@@ -885,6 +898,27 @@ unsafe extern "C" fn poll(
     })
 }
 
+unsafe extern "C" fn send_prepared_audio_timed_generic(
+    peer: *mut c_void,
+    bytes: *const u8,
+    count: usize,
+    packet_frames: u32,
+    timestamp_ms: u32,
+    timing: *const rptadv_iax2_timed_send_v1,
+) -> i32 {
+    unsafe {
+        send_timed(
+            peer,
+            bytes,
+            count,
+            packet_frames,
+            timestamp_ms,
+            timing,
+            IaxPeer::send_prepared_audio_timed_generic,
+        )
+    }
+}
+
 unsafe extern "C" fn send_prepared_audio_timed(
     peer: *mut c_void,
     bytes: *const u8,
@@ -892,6 +926,34 @@ unsafe extern "C" fn send_prepared_audio_timed(
     packet_frames: u32,
     timestamp_ms: u32,
     timing: *const rptadv_iax2_timed_send_v1,
+) -> i32 {
+    unsafe {
+        send_timed(
+            peer,
+            bytes,
+            count,
+            packet_frames,
+            timestamp_ms,
+            timing,
+            IaxPeer::send_prepared_audio_timed,
+        )
+    }
+}
+
+unsafe fn send_timed(
+    peer: *mut c_void,
+    bytes: *const u8,
+    count: usize,
+    packet_frames: u32,
+    timestamp_ms: u32,
+    timing: *const rptadv_iax2_timed_send_v1,
+    send: fn(
+        &mut IaxPeer,
+        &[u8],
+        u32,
+        u32,
+        crate::client::EgressTime,
+    ) -> Result<crate::client::TimedMediaSend, DialError>,
 ) -> i32 {
     boundary(-1, || {
         if timing.is_null()
@@ -901,7 +963,9 @@ unsafe extern "C" fn send_prepared_audio_timed(
             return -1;
         }
         let timing = unsafe { &*timing };
-        if timing.abi_version != 1 || timing.reserved != 0 {
+        // Reject an unrepresentable borrowed byte slice before constructing it.
+        // Keep protocol/profile validation after the original epoch/expiry checks.
+        if timing.abi_version != 1 || timing.reserved != 0 || count > isize::MAX as usize {
             return -1;
         }
         let (Some(peer), Some(bytes)) = (unsafe { peer.cast::<IaxPeer>().as_mut() }, unsafe {
@@ -909,7 +973,8 @@ unsafe extern "C" fn send_prepared_audio_timed(
         }) else {
             return -1;
         };
-        match peer.send_prepared_audio_timed(
+        match send(
+            peer,
             bytes,
             packet_frames,
             timestamp_ms,
