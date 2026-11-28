@@ -2,8 +2,12 @@
 
 use super::*;
 use crate::provider::{
-    AccountConfig, AccountError, DialRequest, MAX_ACCOUNTS, ProviderCallMetadata,
-    RegistrationRequest,
+    AccountConfig, AccountError, DialRequest, MAX_ACCOUNTS, PreparedDial, ProviderCall,
+    ProviderCallMetadata, RegistrationRequest,
+};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    thread::{self, JoinHandle},
 };
 
 /// Borrowed UTF-8 byte span, without a terminating NUL. No pointer is retained.
@@ -441,6 +445,121 @@ pub(super) unsafe extern "C" fn register_account(
     })
 }
 
+/// Optional nonblocking configured-provider origination on a retained server ABI2 listener.
+#[repr(C)]
+pub struct rptadv_iax2_provider_dial_descriptor_v1 {
+    /// Readable byte extent of this table.
+    pub struct_size: u32,
+    /// One.
+    pub abi_version: u32,
+    /// Fixed capability tag, including terminators.
+    pub capability: [u8; 16],
+    /// Reserve an exact listener route and transfer one pending token.
+    pub begin: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const rptadv_iax2_provider_dial_options_v1,
+            *mut *mut c_void,
+        ) -> i32,
+    >,
+    /// Return pending, or consume a finished token and transfer its successful peer.
+    pub poll: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *mut *mut c_void,
+            *mut rptadv_iax2_provider_call_receipt_v1,
+        ) -> i32,
+    >,
+    /// Request termination of this token. The owner still polls to consume it.
+    pub cancel: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+static PROVIDER_DIAL: rptadv_iax2_provider_dial_descriptor_v1 =
+    rptadv_iax2_provider_dial_descriptor_v1 {
+        struct_size: size_of::<rptadv_iax2_provider_dial_descriptor_v1>() as u32,
+        abi_version: 1,
+        capability: *b"rptadv.iaxdial\0\0",
+        begin: Some(begin_provider_dial),
+        poll: Some(poll_provider_dial),
+        cancel: Some(cancel_provider_dial),
+    };
+
+/// Borrow the immutable asynchronous provider-dial table for this DSO lifetime.
+#[unsafe(no_mangle)]
+pub extern "C" fn rptadv_iax2_provider_dial_descriptor_v1()
+-> *const rptadv_iax2_provider_dial_descriptor_v1 {
+    &PROVIDER_DIAL
+}
+
+struct PendingProviderDial {
+    cancelled: Arc<AtomicBool>,
+    task: JoinHandle<Result<ProviderCall, AccountError>>,
+}
+
+unsafe fn prepare_provider_dial(
+    handle: *mut c_void,
+    options: *const rptadv_iax2_provider_dial_options_v1,
+) -> Result<PreparedDial, i32> {
+    let server = unsafe { handle.cast::<ServerHandle>().as_ref() }.ok_or(-1)?;
+    let options = unsafe { sized_ref(options) }.ok_or(-1)?;
+    if options.abi_version != 1 || options.reserved != 0 {
+        return Err(-1);
+    }
+    let id = unsafe { options.account.copy(64) }.ok_or(-1)?;
+    let request = DialRequest {
+        destination: unsafe { options.destination.copy(255) }.ok_or(-1)?,
+        caller_number: unsafe { options.caller_number.copy(255) }.ok_or(-1)?,
+        caller_name: unsafe { options.caller_name.copy(255) }.ok_or(-1)?,
+        context: unsafe { options.context.copy(255) }.ok_or(-1)?,
+        timeout: Duration::from_millis(u64::from(options.timeout_ms)),
+    };
+    server
+        .0
+        .lock()
+        .map_err(|_| -1)?
+        .prepare_dial(&id, options.generation, request)
+        .map_err(status)
+}
+
+unsafe fn dial_outputs<'a>(
+    peer: *mut *mut c_void,
+    receipt: *mut rptadv_iax2_provider_call_receipt_v1,
+) -> Option<(
+    &'a mut *mut c_void,
+    &'a mut rptadv_iax2_provider_call_receipt_v1,
+)> {
+    let peer = unsafe { peer.as_mut() }?;
+    *peer = ptr::null_mut();
+    unsafe { sized_ref(receipt.cast_const()) }?;
+    let receipt = unsafe { &mut *receipt };
+    *receipt = rptadv_iax2_provider_call_receipt_v1 {
+        struct_size: size_of::<rptadv_iax2_provider_call_receipt_v1>() as u32,
+        abi_version: 1,
+        ..Default::default()
+    };
+    Some((peer, receipt))
+}
+
+fn complete_provider_dial(
+    result: Result<ProviderCall, AccountError>,
+    peer: &mut *mut c_void,
+    receipt: &mut rptadv_iax2_provider_call_receipt_v1,
+) -> i32 {
+    let mut call = match result {
+        Ok(call) => call,
+        Err(error) => return status(error),
+    };
+    #[cfg(test)]
+    tests::publication_checkpoint(&call.metadata);
+    if call.peer.ensure_provider_live().is_err() {
+        let _ = call.peer.hangup();
+        return status(AccountError::Retired);
+    }
+    *receipt = (&call.metadata).into();
+    *peer = Box::into_raw(Box::new(call.into_peer())).cast();
+    0
+}
+
 pub(super) unsafe extern "C" fn dial_provider_account(
     handle: *mut c_void,
     options: *const rptadv_iax2_provider_dial_options_v1,
@@ -448,72 +567,81 @@ pub(super) unsafe extern "C" fn dial_provider_account(
     receipt: *mut rptadv_iax2_provider_call_receipt_v1,
 ) -> i32 {
     boundary(-1, || {
-        let Some(peer) = (unsafe { peer.as_mut() }) else {
+        let Some((peer, receipt)) = (unsafe { dial_outputs(peer, receipt) }) else {
             return -1;
         };
-        *peer = ptr::null_mut();
-        if unsafe { sized_ref(receipt.cast_const()) }.is_none() {
-            return -1;
-        }
-        let receipt = unsafe { &mut *receipt };
-        *receipt = rptadv_iax2_provider_call_receipt_v1 {
-            struct_size: size_of::<rptadv_iax2_provider_call_receipt_v1>() as u32,
-            abi_version: 1,
-            ..Default::default()
+        let mut prepared = match unsafe { prepare_provider_dial(handle, options) } {
+            Ok(prepared) => prepared,
+            Err(error) => return error,
         };
-        let (Some(server), Some(options)) =
-            (unsafe { handle.cast::<ServerHandle>().as_ref() }, unsafe {
-                sized_ref(options)
-            })
-        else {
-            return -1;
-        };
-        if options.abi_version != 1 || options.reserved != 0 {
-            return -1;
-        }
-        let (Some(id), Some(destination), Some(caller_number), Some(caller_name), Some(context)) = (
-            unsafe { options.account.copy(64) },
-            unsafe { options.destination.copy(255) },
-            unsafe { options.caller_number.copy(255) },
-            unsafe { options.caller_name.copy(255) },
-            unsafe { options.context.copy(255) },
-        ) else {
-            return -1;
-        };
-        let mut prepared = {
-            let Ok(mut listener) = server.0.lock() else {
-                return -1;
-            };
-            match listener.prepare_dial(
-                &id,
-                options.generation,
-                DialRequest {
-                    destination,
-                    caller_number,
-                    caller_name,
-                    context,
-                    timeout: Duration::from_millis(u64::from(options.timeout_ms)),
-                },
-            ) {
-                Ok(prepared) => prepared,
-                Err(error) => return status(error),
-            }
-        };
-        match prepared.run() {
-            Ok(mut call) => {
-                #[cfg(test)]
-                tests::publication_checkpoint(&call.metadata);
-                if call.peer.ensure_provider_live().is_err() {
-                    let _ = call.peer.hangup();
-                    return -6;
-                }
-                *receipt = (&call.metadata).into();
-                *peer = Box::into_raw(Box::new(call.into_peer())).cast();
-                0
-            }
-            Err(error) => status(error),
-        }
+        complete_provider_dial(prepared.run(), peer, receipt)
     })
+}
+
+unsafe extern "C" fn begin_provider_dial(
+    listener: *mut c_void,
+    options: *const rptadv_iax2_provider_dial_options_v1,
+    token: *mut *mut c_void,
+) -> i32 {
+    boundary(-1, || {
+        let Some(token) = (unsafe { token.as_mut() }) else {
+            return -1;
+        };
+        *token = ptr::null_mut();
+        let mut prepared = match unsafe { prepare_provider_dial(listener, options) } {
+            Ok(prepared) => prepared,
+            Err(error) => return error,
+        };
+        // The existing route reservation bounds setup work. Native media remains on
+        // the shared executor after answer; this worker owns setup only.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&cancelled);
+        let Ok(task) = thread::Builder::new()
+            .name("iax-provider-dial".into())
+            .spawn(move || prepared.run_cancellable(Some(&signal)))
+        else {
+            return status(AccountError::Busy);
+        };
+        *token = Box::into_raw(Box::new(PendingProviderDial { cancelled, task })).cast();
+        0
+    })
+}
+
+unsafe extern "C" fn poll_provider_dial(
+    token: *mut c_void,
+    peer: *mut *mut c_void,
+    receipt: *mut rptadv_iax2_provider_call_receipt_v1,
+) -> i32 {
+    boundary(-1, || {
+        let Some((peer, receipt)) = (unsafe { dial_outputs(peer, receipt) }) else {
+            return -1;
+        };
+        let token = token.cast::<PendingProviderDial>();
+        let Some(pending) = (unsafe { token.as_ref() }) else {
+            return -1;
+        };
+        if !pending.task.is_finished() {
+            return 1;
+        }
+        let PendingProviderDial { cancelled, task } = *unsafe { Box::from_raw(token) };
+        let Ok(mut result) = task.join() else {
+            return status(AccountError::Retired);
+        };
+        if cancelled.load(Ordering::Acquire) {
+            // Cancellation still wins if the worker finished before the result was claimed.
+            if let Ok(call) = &mut result {
+                let _ = call.peer.hangup();
+            }
+            return status(AccountError::Retired);
+        }
+        complete_provider_dial(result, peer, receipt)
+    })
+}
+
+unsafe extern "C" fn cancel_provider_dial(token: *mut c_void) {
+    if let Some(pending) = unsafe { token.cast::<PendingProviderDial>().as_ref() } {
+        pending.cancelled.store(true, Ordering::Release);
+    }
 }
 
 pub(super) unsafe extern "C" fn poll_accounts(

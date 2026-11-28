@@ -454,7 +454,7 @@ const SERVER_DESCRIPTOR: rptadv_iax2_server_descriptor_v2 = rptadv_iax2_server_d
 
 #[cfg(test)]
 #[path = "ffi_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 /// Return the immutable process-lifetime provider-backed client descriptor.
 #[unsafe(no_mangle)]

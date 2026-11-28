@@ -83,6 +83,11 @@ fn formats_egress_codec_packet_timing_uses_retained_opus_provider() {
     )
     .unwrap();
     assert_eq!((peer.format(), peer.sample_rate_hz()), (1u64 << 34, 48000));
+    let jitter = crate::jitter::fixture::Fixture::new();
+    assert!(matches!(
+        unsafe { peer.configure_private_jitter(jitter.descriptor(), [20, 40, 100]) },
+        Err(DialError::InvalidOptions)
+    ));
     let mut encoded = [0; 4000];
     let first = peer.prepare_audio(&[0.0; 37], &mut encoded, false).unwrap();
     assert_eq!((first.consumed_frames, first.encoded_bytes), (37, 0));
@@ -1308,6 +1313,16 @@ fn direct_peer_api_reports_metadata_and_sends_ulaw() {
     assert_eq!(peer.remote_addr(), address);
     assert!(peer.local_addr().unwrap().port() != 0);
     let _ = peer.elapsed_ms();
+
+    let jitter = crate::jitter::fixture::Fixture::new();
+    assert!(matches!(
+        unsafe { peer.configure_private_jitter(jitter.descriptor(), [20, 40, 100]) },
+        Err(DialError::InvalidOptions)
+    ));
+    assert!(matches!(
+        peer.set_private_jitter([20, 40, 100]),
+        Err(DialError::InvalidOptions)
+    ));
 
     let mut incoming = [0.0; 160];
     assert_eq!(

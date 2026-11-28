@@ -768,6 +768,217 @@ fn configure_installed_jitter(peer: &mut IaxPeer, library: &libloading::Library)
     unsafe { peer.configure_jitter(descriptor()) }.unwrap();
 }
 
+#[test]
+fn ordinary_jitter_policy_sets_first_native_deadline_and_preserves_live_media() {
+    use crate::async_ffi::rptadv_iax2_async_descriptor_v1;
+    use crate::codec::providers::ProfileId;
+    use crate::ffi::tests::{establish_profile, optional_ordinary_jitter_setter};
+    use std::{ffi::c_void, ptr};
+
+    let library = unsafe { libloading::Library::new("librptadv_jitter_adapter.so.1") }.unwrap();
+    let descriptor = unsafe {
+        library.get::<unsafe extern "C" fn() -> *const c_void>(
+            b"rptadv_jitter_adapter_descriptor_v1\0",
+        )
+    }
+    .unwrap();
+    let (handle, remote, local) = establish_profile(ProfileId::G711Mu);
+    // The successful public dial returns exclusive ownership of this boxed peer.
+    let mut peer = unsafe { Box::from_raw(handle.cast::<IaxPeer>()) };
+    assert_eq!((peer.format(), peer.sample_rate_hz()), (4, 8000));
+    assert!(peer.provider_ownership.is_none() && !peer.service.active);
+    let api = unsafe { &*rptadv_iax2_async_descriptor_v1() };
+    let set = unsafe { optional_ordinary_jitter_setter(api) };
+    let mut old_prefix = [0_u64; 13];
+    let old = old_prefix.as_mut_ptr().cast::<u8>();
+    type Configure = unsafe extern "C" fn(*mut c_void, *const c_void) -> i32;
+    let configure = unsafe {
+        ptr::copy_nonoverlapping(ptr::from_ref(api).cast::<u8>(), old, 104);
+        old.cast::<u32>().write(104);
+        assert!(optional_ordinary_jitter_setter(old.cast()).is_none());
+        old.add(64).cast::<Option<Configure>>().read_unaligned()
+    }
+    .unwrap();
+    let raw = ptr::from_mut(&mut *peer).cast();
+    if let Some(set) = set {
+        assert_eq!(unsafe { set(ptr::null_mut(), 20, 40, 100) }, -1);
+        assert_eq!(unsafe { set(raw, 20, 40, 100) }, -1);
+    }
+    assert_eq!(unsafe { configure(raw, descriptor()) }, 0);
+    assert_eq!(
+        unsafe { (api.peer_set_private_jitter)(raw, 20, 40, 100) },
+        -1
+    );
+    if let Some(set) = set {
+        assert_eq!(unsafe { set(raw, 20, 40, 100) }, 0);
+    }
+    let initial = peer.playout.as_ref().unwrap().observe().unwrap().delay;
+    let clock = SourceTimeInput {
+        host_clock_epoch: 1,
+        reference_now_ns: 1_000_000_000,
+        acknowledged_media_epoch: 1,
+    };
+    assert_eq!(
+        peer.poll_timed(&mut [0.0; 160], &mut [], clock)
+            .unwrap()
+            .event,
+        IaxPeerEvent::None
+    );
+
+    // Drive the real socket and media dispatcher. Use its own actual arrival
+    // timestamp to sample the provider's scheduled deadline without a sleep.
+    let queue = |peer: &mut IaxPeer, timestamp, value| {
+        remote.send_to(&mini(timestamp, value), local).unwrap();
+        let limit = Instant::now() + Duration::from_secs(1);
+        let mut packet = [0; 2048];
+        let (length, address, arrived_at, receipt) = loop {
+            if let Some(datagram) = peer.endpoint.receive(&mut packet).unwrap() {
+                break datagram;
+            }
+            assert!(Instant::now() < limit);
+            std::thread::yield_now();
+        };
+        assert_eq!(address, peer.remote_addr());
+        peer.incoming_receipt = receipt;
+        assert_eq!(
+            peer.receive_event(&packet[..length], arrived_at, &mut [], &mut [])
+                .unwrap(),
+            IaxPeerEvent::None
+        );
+        arrived_at
+    };
+    let arrived_at = queue(&mut peer, 20, 0x80);
+    let playout = peer.playout.as_mut().unwrap();
+    assert_eq!(playout.original_deadline(), Some(arrived_at));
+    assert_eq!(
+        playout
+            .poll_with_codec(arrived_at, &mut [0.0; 160], None)
+            .unwrap(),
+        IaxPeerEvent::None
+    );
+    let first_deadline = playout.deadline(arrived_at).unwrap();
+    assert_eq!(
+        (initial, first_deadline.duration_since(arrived_at)),
+        (320, Duration::from_millis(40)),
+        "ordinary JSON initial jitter reaches the first native deadline"
+    );
+    let set = set.expect("ordinary policy requires the optional checked setter");
+
+    // This negotiated codec can also opt in to the distinct private service.
+    let (other, _other_remote, _) = establish_profile(ProfileId::G711Mu);
+    let mut other = unsafe { Box::from_raw(other.cast::<IaxPeer>()) };
+    let fixture = crate::jitter::fixture::Fixture::new();
+    let raw = ptr::from_mut(&mut *other).cast();
+    assert_eq!(unsafe { configure(raw, fixture.descriptor()) }, 0);
+    assert_eq!(unsafe { set(raw, 160, 180, 500) }, 0);
+    assert_eq!(unsafe { set(raw, 20, 40, 100) }, -1);
+    assert_eq!(
+        fixture.policy(),
+        (1280, 1440, 4000, crate::jitter::MAX_PAYLOAD as u32)
+    );
+    assert!(other.provider_ownership.is_none());
+    other.activate_private_source().unwrap();
+    let raw = ptr::from_mut(&mut *other).cast();
+    assert_eq!(unsafe { set(raw, 160, 180, 500) }, -1);
+
+    // Leave one network loss between two real packets. Keep the first
+    // decoded suffix held while applying and rolling back the edit.
+    queue(&mut peer, 60, 0x00);
+    let runtime = crate::provider_tests::runtime();
+    let (wake, ingress) = peer.prepare_async_ingress(runtime.handle()).unwrap();
+    let (socket, producer, owner) = ingress.unwrap();
+    let pump = crate::async_driver::DatagramPump::from_socket(
+        runtime.handle(),
+        socket,
+        remote.local_addr().unwrap(),
+        producer,
+        Some(owner),
+    );
+    let (done, finished) = mpsc::sync_channel(1);
+    let driver = crate::async_driver::PeerDriver::attach(runtime.handle(), wake, move || {
+        let mut first = [0.0; 40];
+        let event = |peer: &mut IaxPeer, now, pcm: &mut [f32]| {
+            let decoder = peer.codecs.as_mut().map(|codecs| &mut codecs.decoder);
+            peer.playout
+                .as_mut()
+                .unwrap()
+                .poll_with_codec(now, pcm, decoder)
+                .unwrap()
+        };
+        assert_eq!(
+            event(&mut peer, first_deadline, &mut first),
+            IaxPeerEvent::Audio(40)
+        );
+        assert!(first.iter().all(|value| *value > 0.9));
+        let snapshot = |peer: &IaxPeer| {
+            let observation = peer.observe().unwrap();
+            (
+                observation.jitter_queued_packets,
+                observation.jitter_buffered_span_samples,
+                observation.jitter_limit_resets,
+                observation.jitter_overload_drops,
+                peer.playout.as_ref().unwrap().original_deadline(),
+                observation.jitter_delay_samples,
+            )
+        };
+        let before = snapshot(&peer);
+        assert!(before.0 > 0 && before.1 > 0);
+        assert_eq!(before.4, Some(arrived_at));
+        let raw = ptr::from_mut(&mut *peer).cast();
+        assert_eq!(unsafe { set(raw, 80, 20, 40) }, -1);
+        assert_eq!(unsafe { set(raw, 20, 40, 120) }, 0);
+        assert_eq!(snapshot(&peer), before);
+        let raw = ptr::from_mut(&mut *peer).cast();
+        assert_eq!(unsafe { set(raw, 20, 40, 100) }, 0);
+        assert_eq!(snapshot(&peer), before);
+        let mut suffix = [0.0; 120];
+        assert_eq!(
+            event(&mut peer, first_deadline, &mut suffix),
+            IaxPeerEvent::Audio(120)
+        );
+        assert!(suffix.iter().all(|value| *value == first[0]));
+
+        let mut now = first_deadline + Duration::from_millis(20);
+        let mut later = [0.0; 160];
+        let mut delivered = false;
+        for _ in 0..8 {
+            let before = peer.observe().unwrap().jitter_missing_samples;
+            match event(&mut peer, now, &mut later) {
+                IaxPeerEvent::None => {
+                    now = peer.playout.as_ref().unwrap().deadline(now).unwrap();
+                }
+                IaxPeerEvent::Audio(count) if later[..count].iter().all(|value| *value < -0.9) => {
+                    assert_eq!(count, 160);
+                    delivered = true;
+                    break;
+                }
+                IaxPeerEvent::Audio(count) => {
+                    assert!(later[..count].iter().all(|value| value.is_finite()));
+                    assert!(peer.observe().unwrap().jitter_missing_samples > before);
+                }
+                IaxPeerEvent::Gap(count) => assert!(count > 0 && count <= 160),
+                other => panic!("unexpected ordinary playout event {other:?}"),
+            }
+        }
+        assert!(delivered);
+        let after = peer.observe().unwrap();
+        assert!(after.jitter_missing_samples > 0);
+        assert_eq!(
+            (after.jitter_limit_resets, after.jitter_overload_drops),
+            (0, 0)
+        );
+        peer.hangup().unwrap();
+        let raw = ptr::from_mut(&mut *peer).cast();
+        assert_eq!(unsafe { set(raw, 20, 40, 100) }, -1);
+        done.send(()).unwrap();
+        None
+    });
+    let result = finished.recv_timeout(Duration::from_secs(2));
+    driver.detach();
+    pump.detach();
+    result.unwrap();
+}
+
 fn radio(sequence: u8, subclass: u8) -> Vec<u8> {
     serialize_full_frame(
         &FullFrameHeader {
@@ -1760,4 +1971,28 @@ fn receipt_cutoff_helper_accepts_real_untimed_peer_and_receipt() {
         .expect("genuine timestamped UDP receipt");
     assert!(!peer.timed.enabled);
     assert!(!peer.receipt_before_timed_cutoff(Some(receipt)));
+}
+
+#[test]
+fn cancellation_before_new_leaves_the_dedicated_socket_silent() {
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    let result = crate::client::dial_new_transport(
+        crate::client::CallRequest {
+            remote: receiver.local_addr().unwrap(),
+            local_call: 17,
+            secret: "",
+            timeout: std::time::Duration::from_secs(2),
+        },
+        &[],
+        None,
+        None,
+        Some(&std::sync::atomic::AtomicBool::new(true)),
+        |_| panic!("cancelled dial promoted"),
+    );
+    assert!(matches!(result, Err(super::DialError::Hangup)));
+    assert_eq!(
+        receiver.recv_from(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

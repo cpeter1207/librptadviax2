@@ -95,6 +95,39 @@ struct rptadv_iax2_async_descriptor_v1 {
      * UINT64_MAX clears the deadline; zero is due now. Call only on the peer
      * owner. Protocol and jitter deadlines remain independently scheduled. */
     int32_t (*peer_set_deadline)(void *peer, uint64_t wake_after_ns);
+    /** Optional append-only private-call suffix. Check struct_size and this
+     * pointer before calling. On a unique, unattached provider-owned G.711
+     * call, create packet jitter with ordered millisecond delays. An invalid
+     * range, overflow, ordinary repeater, or second setup fails without
+     * changing the call or an existing jitter context. The released prefix
+     * peer_configure_jitter continues to supply its fixed default policy.
+     * Supply a valid jitter ABI 1 provider with exclusive, serially movable
+     * contexts. Callbacks may neither retain borrowed inputs nor unwind.
+     * Keep descriptor/code live until the peer is destroyed after detach. */
+    int32_t (*peer_configure_private_jitter)(void *peer, const void *descriptor,
+                                            uint32_t minimum_ms, uint32_t initial_ms,
+                                            uint32_t maximum_ms);
+    /** Optional suffix. On the exclusive private call owner, before attachment
+     * or inside its serialized callback, edit the existing jitter context in
+     * place. Check struct_size and pointer before use. Zero succeeds, including
+     * an identical tuple; negative rejects an invalid tuple, retired account,
+     * unconfigured peer or changed tuple unsupported by the neutral provider.
+     * A successful edit preserves queued media, codec state and source clock.
+     * The new initial delay applies at the next genuine priming epoch. */
+    int32_t (*peer_set_private_jitter)(void *peer, uint32_t minimum_ms,
+                                       uint32_t initial_ms, uint32_t maximum_ms);
+    /** Optional ordinary-peer suffix. Check struct_size through this pointer
+     * and check the pointer before use. Update configured jitter on the exclusive
+     * ordinary owner, before attachment or in the serialized attached callback.
+     * To select the first playout policy, call after peer_configure_jitter and
+     * before polling, attaching or otherwise priming playout. Zero succeeds,
+     * including an identical tuple. Negative leaves the context unchanged on
+     * null, unconfigured, terminal, provider-owned, private-source, invalid
+     * bounds or an unsupported changed tuple. Preserve the existing context,
+     * queued media, codec/PLC state and source clock. An already primed owner
+     * uses the new initial delay at the next genuine priming. */
+    int32_t (*peer_set_ordinary_jitter)(void *peer, uint32_t minimum_ms,
+                                        uint32_t initial_ms, uint32_t maximum_ms);
 };
 
 /** Obtain optional async ABI 1; existing synchronous clients need not use it. */
@@ -554,6 +587,29 @@ struct rptadv_iax2_server_descriptor_v2 {
 
 /** Borrow the immutable listener table while this shared library remains loaded. */
 const struct rptadv_iax2_server_descriptor_v2 *rptadv_iax2_server_descriptor_v2(void);
+
+/** Optional ABI1 configured-account origination on the registered listener's source socket.
+ * A single control owner serializes each token's poll/cancel calls. The listener and
+ * library must outlive all its tokens. No call operation belongs on the audio path. */
+struct rptadv_iax2_provider_dial_descriptor_v1 {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint8_t capability[16];
+    /** Copy the request, reserve its route and return a unique token, or return an error.
+     * Does not wait for network setup or answer. Requires async server_enable. */
+    int32_t (*begin)(void *listener, const struct rptadv_iax2_provider_dial_options_v1 *options,
+        void **token);
+    /** Return 1 while pending. With valid output pointers, consume the token on 0
+     * (answered with ownership of the returned peer) or any negative terminal error.
+     * A malformed output pointer or size returns -1 without consuming a live token. */
+    int32_t (*poll)(void *token, void **peer, struct rptadv_iax2_provider_call_receipt_v1 *receipt);
+    /** Cancel only this pending operation. No wait and no token transfer. Continue
+     * polling until terminal, even after listener or account retirement. */
+    void (*cancel)(void *token);
+};
+
+/** Borrow this optional immutable table while its shared library remains loaded. */
+const struct rptadv_iax2_provider_dial_descriptor_v1 *rptadv_iax2_provider_dial_descriptor_v1(void);
 
 #ifdef __cplusplus
 }

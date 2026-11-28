@@ -17,6 +17,7 @@ use std::{
     collections::VecDeque,
     io,
     net::{IpAddr, SocketAddr},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -491,6 +492,9 @@ impl IaxPeer {
         &mut self,
         descriptor: *const std::ffi::c_void,
     ) -> Result<(), DialError> {
+        if self.provider_ownership.is_some() {
+            return unsafe { self.configure_private_jitter(descriptor, [20, 40, 100]) };
+        }
         if self.async_attached || self.playout.is_some() {
             return Err(DialError::InvalidOptions);
         }
@@ -499,18 +503,61 @@ impl IaxPeer {
             .codecs
             .as_ref()
             .map_or(rate / 100, |codecs| codecs.loss_unit);
-        let jitter = if self.provider_ownership.is_some() {
-            // Both provider constructors use FormatCatalog::phone before NEW/
-            // AUTHREQ. Its verified 8 kHz G.711 coding unit divides160, so the
-            // retained Stream's20 ms packet is exactly160 frames. Identity and
-            // codec fields are private and immutable through this lifecycle.
-            unsafe { crate::jitter::Jitter::phone(descriptor) }
-        } else {
-            unsafe { crate::jitter::Jitter::new_at_rate(descriptor, rate, loss_unit) }
-        }
-        .map_err(|_| DialError::InvalidOptions)?;
+        let jitter = unsafe { crate::jitter::Jitter::new_at_rate(descriptor, rate, loss_unit) }
+            .map_err(|_| DialError::InvalidOptions)?;
         self.playout = Some(Playout::new_at_rate(jitter, self.connected_at, rate));
         Ok(())
+    }
+
+    /// Configure the actual packet jitter owner for a private G.711 call only.
+    /// Both native provider constructors bind the 8 kHz, 160-frame coding unit.
+    ///
+    /// # Safety
+    /// The caller owns this unattached peer. The descriptor must be a valid
+    /// ABI 1 jitter provider with independently owned, serially movable
+    /// contexts. Callbacks neither retain borrowed arguments nor unwind.
+    /// Keep the descriptor and its DSO valid through peer destruction.
+    pub unsafe fn configure_private_jitter(
+        &mut self,
+        descriptor: *const std::ffi::c_void,
+        delays_ms: [u32; 3],
+    ) -> Result<(), DialError> {
+        self.ensure_provider_live()?;
+        if self.sample_rate_hz() != 8000
+            || self.provider_ownership.is_none()
+            || self.async_attached
+            || self.playout.is_some()
+        {
+            return Err(DialError::InvalidOptions);
+        }
+        let jitter = unsafe { crate::jitter::Jitter::phone_with_delays(descriptor, delays_ms) }
+            .map_err(|_| DialError::InvalidOptions)?;
+        self.playout = Some(Playout::new_at_rate(jitter, self.connected_at, 8000));
+        Ok(())
+    }
+
+    /// Edit jitter bounds on the existing private call's exclusive media owner.
+    pub(crate) fn set_private_jitter(&mut self, delays_ms: [u32; 3]) -> Result<(), DialError> {
+        self.ensure_provider_live()?;
+        if self.provider_ownership.is_none() {
+            return Err(DialError::InvalidOptions);
+        }
+        self.playout
+            .as_mut()
+            .ok_or(DialError::InvalidOptions)?
+            .set_delays(delays_ms)
+    }
+
+    /// Edit the existing ordinary playout on its exclusive owner.
+    pub(crate) fn set_ordinary_jitter(&mut self, delays_ms: [u32; 3]) -> Result<(), DialError> {
+        self.ensure_provider_live()?;
+        if self.provider_ownership.is_some() || self.service.active || !self.setup.is_linked() {
+            return Err(DialError::InvalidOptions);
+        }
+        self.playout
+            .as_mut()
+            .ok_or(DialError::InvalidOptions)?
+            .set_delays(delays_ms)
     }
 
     /// Prepare one queue-backed receive owner before its retained callback starts.
@@ -898,10 +945,18 @@ impl IaxPeer {
         self.poll_transport_event(pcm, text)
     }
 
-    fn wait_answer(&mut self, deadline: Instant) -> Result<(), DialError> {
+    fn wait_answer(
+        &mut self,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(), DialError> {
         let mut pcm = [0.0; MAX_PACKET_SIZE];
         let mut text = [0; MAX_PACKET_SIZE];
         while Instant::now() < deadline {
+            if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
+                let _ = self.hangup();
+                return Err(DialError::Hangup);
+            }
             let event = self.poll_transport_event(&mut pcm, &mut text)?;
             if self.answered {
                 return Ok(());
@@ -1009,7 +1064,7 @@ impl IaxPeer {
             if frame.header.frame_type == 1 && text.is_empty() && !self.service.active {
                 return Err(DialError::InvalidOptions);
             }
-            if matches!(frame.header.frame_type, 1 | 4 | 6 | 7 | 10) {
+            if matches!(frame.header.frame_type, 1 | 4 | 6 | 7 | 10 | 12) {
                 // ACK credit is independent of the received frame's sequence.
                 // Validate identity first, and free sent slots before a reliable reply.
                 self.setup
@@ -1511,7 +1566,7 @@ pub(crate) fn dial_new(
     elements: &[InformationElement<'_>],
     catalog: Option<std::sync::Arc<FormatCatalog>>,
 ) -> Result<IaxPeer, DialError> {
-    dial_new_transport(options, elements, catalog, None, |_| Ok(()))
+    dial_new_transport(options, elements, catalog, None, None, |_| Ok(()))
 }
 
 pub(crate) fn dial_new_transport(
@@ -1519,6 +1574,7 @@ pub(crate) fn dial_new_transport(
     elements: &[InformationElement<'_>],
     catalog: Option<std::sync::Arc<FormatCatalog>>,
     shared: Option<SharedDial>,
+    cancelled: Option<&AtomicBool>,
     mut promote: impl FnMut(u16) -> Result<(), DialError>,
 ) -> Result<IaxPeer, DialError> {
     let started = Instant::now();
@@ -1587,6 +1643,9 @@ pub(crate) fn dial_new_transport(
     let mut setup =
         OutboundCallSetup::new(options.local_call, 0, &elements).map_err(DialError::Protocol)?;
     let mut pending_packet = setup.initial_packet().to_vec();
+    if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
+        return Err(DialError::Hangup);
+    }
     send_setup(&endpoint, &pending_packet)?;
 
     let mut retry_interval = INITIAL_RETRY;
@@ -1595,6 +1654,13 @@ pub(crate) fn dial_new_transport(
     let mut acknowledged = false;
     let mut packet = [0_u8; MAX_PACKET_SIZE];
     while Instant::now() < deadline {
+        if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
+            let timestamp = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+            if let Some(packet) = setup.cancel_pending(timestamp) {
+                let _ = send_setup(&endpoint, &packet);
+            }
+            return Err(DialError::Hangup);
+        }
         if let Some(owner) = &provider_ownership {
             owner
                 .check()
@@ -1683,7 +1749,7 @@ pub(crate) fn dial_new_transport(
                     playout: None,
                     poll_failure_reported: false,
                 };
-                peer.wait_answer(deadline)?;
+                peer.wait_answer(deadline, cancelled)?;
                 return Ok(peer);
             }
             OutboundSetupResponse::Rejected { acknowledgement } => {

@@ -62,6 +62,20 @@ impl Fixture {
             reserved: 0,
         }
     }
+    fn dial_request(&self) -> rptadv_iax2_provider_dial_options_v1 {
+        rptadv_iax2_provider_dial_options_v1 {
+            struct_size: size_of::<rptadv_iax2_provider_dial_options_v1>() as u32,
+            abi_version: 1,
+            generation: 7,
+            account: rptadv_iax2_bytes_v1::view("provider-one"),
+            destination: rptadv_iax2_bytes_v1::view("999"),
+            caller_number: rptadv_iax2_bytes_v1::view(""),
+            caller_name: rptadv_iax2_bytes_v1::view(""),
+            context: rptadv_iax2_bytes_v1::view(""),
+            timeout_ms: 8000,
+            reserved: 0,
+        }
+    }
     fn registration(&self) -> rptadv_iax2_registration_options_v1 {
         rptadv_iax2_registration_options_v1 {
             struct_size: size_of::<rptadv_iax2_registration_options_v1>() as u32,
@@ -808,7 +822,7 @@ fn real_ffi_registration_and_dial_transport_errors_preserve_cleared_outputs() {
 fn actual_kernel_failures_reject_nonce_or_local_address_without_admitting_or_leaking_owner() {
     const CHILD: &str = "RPTADV_IAX_KERNEL_FAILURE_CHILD";
     let Some(selection) = std::env::var_os(CHILD) else {
-        for selection in ["0", "1", "2"] {
+        for selection in ["0", "1", "2", "7"] {
             let output=std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "ffi::provider::tests::actual_kernel_failures_reject_nonce_or_local_address_without_admitting_or_leaking_owner", "--nocapture"])
                 .env(CHILD,selection).output().unwrap();
@@ -862,6 +876,20 @@ fn actual_kernel_failures_reject_nonce_or_local_address_without_admitting_or_lea
     let selection = selection.to_str().unwrap().parse::<u32>().unwrap();
     let server = unsafe { &*fixture.handle.cast::<ServerHandle>() };
     let bound = server.0.lock().unwrap().local_addr().unwrap();
+    if selection == 7 {
+        // glibc selects clone or clone3 according to the kernel and architecture.
+        assert_eq!(unsafe { install(7) }, 0);
+        assert_eq!(unsafe { install(8) }, 0);
+        let mut request = fixture.dial_request();
+        request.generation = account.generation;
+        let mut token = ptr::dangling_mut();
+        assert_eq!(
+            unsafe { begin_provider_dial(fixture.handle, &request, &mut token) },
+            status(AccountError::Busy)
+        );
+        assert!(token.is_null());
+        return;
+    }
     if selection != 2 {
         assert_eq!(unsafe { install(selection) }, 0);
     }
@@ -1058,6 +1086,203 @@ fn exact_outgoing_account_retirement_at_final_publication_never_transfers_the_an
             .active_routes,
         0
     );
+}
+
+#[test]
+fn asynchronous_provider_dial_cancels_only_the_held_call() {
+    use crate::protocol::{
+        FullFrameHeader, IaxCommand, decode_iax_command, parse_full_frame_packet,
+        serialize_full_frame,
+    };
+    use std::{thread, time::Instant};
+
+    let fixture = Fixture::new();
+    assert_eq!(
+        unsafe { server_enable_async(fixture.handle, crate::provider_tests::runtime()) },
+        0
+    );
+    let socket = &fixture._remote;
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let receive = || {
+        let mut bytes = [0; 2048];
+        let (length, source) = socket.recv_from(&mut bytes).unwrap();
+        let frame = parse_full_frame_packet(&bytes[..length]).unwrap();
+        (frame.header, source)
+    };
+    let send = |local, remote, source, sequence, kind, subclass, payload: &[u8]| {
+        let bytes = serialize_full_frame(
+            &FullFrameHeader {
+                source_call_number: remote,
+                destination_call_number: local,
+                retransmission: false,
+                timestamp: u32::from(sequence),
+                outgoing_sequence: sequence,
+                incoming_sequence: 1,
+                frame_type: kind,
+                subclass,
+                subclass_is_log: false,
+            },
+            payload,
+        )
+        .unwrap();
+        socket.send_to(&bytes, source).unwrap();
+    };
+    let ops = unsafe { &*rptadv_iax2_provider_dial_descriptor_v1() };
+    let begin = || {
+        let options = fixture.dial_request();
+        let mut token = ptr::null_mut();
+        assert_eq!(
+            unsafe { ops.begin.unwrap()(fixture.handle, &options, &mut token) },
+            0
+        );
+        let (new, source) = receive();
+        assert_eq!(decode_iax_command(&new), Ok(Some(IaxCommand::New)));
+        (token, new.source_call_number, source)
+    };
+    let poll = |token| {
+        let mut receipt = rptadv_iax2_provider_call_receipt_v1 {
+            struct_size: size_of::<rptadv_iax2_provider_call_receipt_v1>() as u32,
+            ..Default::default()
+        };
+        let mut peer = ptr::null_mut();
+        let result = unsafe { ops.poll.unwrap()(token, &mut peer, &mut receipt) };
+        (result, peer, receipt)
+    };
+    let finish = |token| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let result = poll(token);
+            if result.0 != 1 {
+                break result;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    let request = fixture.dial_request();
+    let mut token = ptr::dangling_mut();
+    assert_eq!(
+        unsafe { begin_provider_dial(fixture.handle, &request, ptr::null_mut()) },
+        -1
+    );
+    assert_eq!(
+        unsafe { begin_provider_dial(ptr::null_mut(), &request, &mut token) },
+        -1
+    );
+    assert!(token.is_null());
+    unsafe { cancel_provider_dial(ptr::null_mut()) };
+    let (result, peer, receipt) = poll(ptr::null_mut());
+    assert_eq!((result, receipt.call_generation), (-1, 0));
+    assert!(peer.is_null());
+
+    // A completed worker panic is contained before publishing either output.
+    let token = Box::into_raw(Box::new(PendingProviderDial {
+        task: thread::spawn(|| panic!("dial worker test")),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    }))
+    .cast();
+    let (result, peer, receipt) = finish(token);
+    assert_eq!((result, receipt.call_generation), (-6, 0));
+    assert!(peer.is_null());
+
+    // A reservation cancelled before install must never emit a NEW.
+    let mut prepared = unsafe { prepare_provider_dial(fixture.handle, &request) }.unwrap();
+    assert!(matches!(
+        prepared.run_cancellable(Some(&AtomicBool::new(true))),
+        Err(AccountError::Retired)
+    ));
+    drop(prepared);
+    let (token, _, _) = begin();
+    unsafe { cancel_provider_dial(token) };
+    assert_eq!(finish(token).0, -6);
+
+    // Before ACCEPT, the authenticated call number determines the HANGUP destination.
+    let (token, local, source) = begin();
+    send(local, 77, source, 0, 6, 8, &[14, 2, 0, 2, 15, 1, b'x']);
+    let (auth, _) = receive();
+    assert_eq!(decode_iax_command(&auth), Ok(Some(IaxCommand::AuthRep)));
+    unsafe { cancel_provider_dial(token) };
+    let (hangup, _) = receive();
+    assert_eq!(decode_iax_command(&hangup), Ok(Some(IaxCommand::Hangup)));
+    assert_eq!(
+        (hangup.source_call_number, hangup.destination_call_number),
+        (local, 77)
+    );
+    assert_eq!(finish(token).0, -6);
+
+    let (first, held, source) = begin();
+    send(held, 77, source, 0, 6, 7, &[9, 4, 0, 0, 0, 4]);
+    let (ack, _) = receive();
+    assert_eq!(decode_iax_command(&ack), Ok(Some(IaxCommand::Ack)));
+    let mut short = rptadv_iax2_provider_call_receipt_v1 {
+        struct_size: 4,
+        ..Default::default()
+    };
+    let mut wrong_peer = ptr::dangling_mut::<c_void>();
+    assert_eq!(
+        unsafe { ops.poll.unwrap()(first, &mut wrong_peer, &mut short) },
+        -1
+    );
+    assert!(wrong_peer.is_null());
+    assert_eq!(poll(first).0, 1);
+
+    let (second, answering, second_source) = begin();
+    assert_eq!(source, second_source);
+    assert_ne!(held, answering);
+    send(answering, 78, source, 0, 6, 7, &[9, 4, 0, 0, 0, 4]);
+    let (ack, _) = receive();
+    assert_eq!(decode_iax_command(&ack), Ok(Some(IaxCommand::Ack)));
+    send(answering, 78, source, 1, 4, 4, &[]);
+    let (ack, _) = receive();
+    assert_eq!(decode_iax_command(&ack), Ok(Some(IaxCommand::Ack)));
+    assert_eq!(poll(first).0, 1);
+    let (status, peer, receipt) = finish(second);
+    assert_eq!(status, 0);
+    assert_eq!(receipt.local_call, answering);
+    assert!(!peer.is_null());
+
+    unsafe { ops.cancel.unwrap()(first) };
+    let (hangup, _) = receive();
+    assert_eq!(decode_iax_command(&hangup), Ok(Some(IaxCommand::Hangup)));
+    assert_eq!(hangup.source_call_number, held);
+    assert_eq!(hangup.destination_call_number, 77);
+    let (status, cancelled, receipt) = finish(first);
+    assert_eq!(status, -6);
+    assert!(cancelled.is_null());
+    assert_eq!(receipt.call_generation, 0);
+    assert_eq!(unsafe { send_digit(peer, b'7') }, 0);
+    let (digit, _) = receive();
+    assert_eq!(digit.source_call_number, answering);
+    assert_eq!(digit.destination_call_number, 78);
+    assert_eq!((digit.frame_type, digit.subclass), (1, b'7'));
+    // Complete a separate call, then cancel it before the caller claims the peer.
+    let (late, local, source) = begin();
+    send(local, 79, source, 0, 6, 7, &[9, 4, 0, 0, 0, 4]);
+    assert_eq!(decode_iax_command(&receive().0), Ok(Some(IaxCommand::Ack)));
+    send(local, 79, source, 1, 4, 4, &[]);
+    assert_eq!(decode_iax_command(&receive().0), Ok(Some(IaxCommand::Ack)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !unsafe { &*late.cast::<PendingProviderDial>() }
+        .task
+        .is_finished()
+    {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    unsafe { cancel_provider_dial(late) };
+    let (result, retired, receipt) = finish(late);
+    assert_eq!((result, receipt.call_generation), (-6, 0));
+    assert!(retired.is_null());
+    let (hangup, _) = receive();
+    assert_eq!(decode_iax_command(&hangup), Ok(Some(IaxCommand::Hangup)));
+    assert_eq!(
+        (hangup.source_call_number, hangup.destination_call_number),
+        (local, 79)
+    );
+    unsafe { destroy(peer) };
 }
 
 #[path = "configuration_ffi_tests.rs"]

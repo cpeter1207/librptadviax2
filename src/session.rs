@@ -775,6 +775,18 @@ impl OutboundCallSetup {
         if self.state != State::Linked {
             return Err(CallSetupError::CallFinished);
         }
+        self.hangup_packet(timestamp_ms)
+    }
+
+    /// Cancel setup after a peer has disclosed its call number.
+    pub(crate) fn cancel_pending(&mut self, timestamp_ms: u32) -> Option<Vec<u8>> {
+        if !matches!(self.state, State::AwaitingResponse | State::AwaitingAccept) {
+            return None;
+        }
+        self.hangup_packet(timestamp_ms).ok()
+    }
+
+    fn hangup_packet(&mut self, timestamp_ms: u32) -> Result<Vec<u8>, CallSetupError> {
         let remote_call = self.remote_call.ok_or(CallSetupError::CallFinished)?;
         let packet = serialize_full_frame(
             &self.outgoing_header(
@@ -966,7 +978,7 @@ impl OutboundCallSetup {
         packet: &[u8],
     ) -> Result<LinkedCallResponse, CallSetupError> {
         let frame = parse_full_frame_packet(packet).map_err(|_| CallSetupError::InvalidFrame)?;
-        if frame.header.frame_type == 1 {
+        if matches!(frame.header.frame_type, 1 | 12) {
             return self.receive_dtmf(&frame.header, frame.payload);
         }
         if frame.header.frame_type == 7 {
@@ -1123,7 +1135,7 @@ impl OutboundCallSetup {
         if !matches!(header.subclass, b'0'..=b'9' | b'A'..=b'D' | b'*' | b'#') {
             return Err(CallSetupError::InvalidDtmfDigit(header.subclass));
         }
-        if !payload.is_empty() {
+        if header.subclass_is_log || !payload.is_empty() {
             return Err(CallSetupError::InvalidFrame);
         }
         if let Some(response) = self.duplicate_response(header, None, payload)? {
@@ -1134,10 +1146,16 @@ impl OutboundCallSetup {
         let acknowledgement = self.acknowledgement(header, next_incoming)?;
         self.consume_incoming(next_incoming);
         self.remember_response(None, header, payload, acknowledgement.clone());
-        Ok(LinkedCallResponse::Digit {
-            digit: header.subclass,
-            acknowledgement,
-        })
+        // Asterisk sends BEGIN (12) and END (1) as separate reliable frames.
+        // Both consume their sequence, but only END completes a digit.
+        if header.frame_type == 12 {
+            Ok(LinkedCallResponse::Send(acknowledgement))
+        } else {
+            Ok(LinkedCallResponse::Digit {
+                digit: header.subclass,
+                acknowledgement,
+            })
+        }
     }
 
     /// Replay a setup/reliable reply or recover linked sequence reordering.

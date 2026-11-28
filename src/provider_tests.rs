@@ -228,6 +228,15 @@ pub(crate) fn catalog() -> Arc<crate::formats::FormatCatalog> {
 
 #[test]
 fn configured_provider_dial_uses_the_listener_and_retirement_fences_retained_media() {
+    exercise_registered_dial(None);
+}
+
+#[test]
+fn authored_private_jitter_uses_checked_native_delay_on_a_real_registered_call() {
+    exercise_registered_dial(Some([30, 85, 140]));
+}
+
+fn exercise_registered_dial(policy: Option<[u32; 3]>) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -361,8 +370,81 @@ fn configured_provider_dial_uses_the_listener_and_retirement_fences_retained_med
     assert!(matches!(peer.send_prepared_audio(&[0xff; 80], 80, 0),
         Err(crate::client::DialError::Provider(error)) if error.status == crate::codec::providers::Status::Malformed));
     let jitter = crate::jitter::fixture::Fixture::new();
-    unsafe { peer.configure_jitter(jitter.descriptor()) }.unwrap();
-    assert_eq!(jitter.policy(), (160, 320, 800, 160));
+    if let Some([minimum, initial, maximum]) = policy {
+        // Read the optional function with the same byte-extent check as an external C consumer.
+        // The released default call supplies a measured baseline when testing the old table.
+        use crate::async_ffi::{AsyncDescriptor, rptadv_iax2_async_descriptor_v1};
+        use std::{
+            ffi::c_void,
+            mem::{offset_of, size_of},
+        };
+        type Configure = unsafe extern "C" fn(*mut c_void, *const c_void, u32, u32, u32) -> i32;
+        let api = unsafe { &*rptadv_iax2_async_descriptor_v1() };
+        let offset = offset_of!(AsyncDescriptor, peer_set_deadline) + size_of::<usize>();
+        if api.struct_size as usize >= offset + size_of::<Configure>() {
+            let configure = unsafe {
+                std::ptr::from_ref(api)
+                    .cast::<u8>()
+                    .add(offset)
+                    .cast::<Configure>()
+                    .read_unaligned()
+            };
+            let raw = std::ptr::from_mut(&mut peer).cast();
+            // Bad ordering and an unrepresentable delay must leave the call unconfigured.
+            assert_ne!(
+                unsafe { configure(raw, jitter.descriptor(), initial, minimum, maximum) },
+                0
+            );
+            assert_ne!(
+                unsafe { configure(raw, jitter.descriptor(), minimum, initial, u32::MAX) },
+                0
+            );
+            assert_eq!(
+                unsafe { configure(raw, jitter.descriptor(), minimum, initial, maximum) },
+                0
+            );
+            assert_ne!(
+                unsafe { configure(raw, jitter.descriptor(), minimum, initial, maximum) },
+                0
+            );
+        } else {
+            unsafe { peer.configure_jitter(jitter.descriptor()) }.unwrap();
+        }
+        if let Some(set_ordinary) =
+            unsafe { crate::ffi::tests::optional_ordinary_jitter_setter(api) }
+        {
+            let raw = std::ptr::from_mut(&mut peer).cast();
+            assert_eq!(unsafe { set_ordinary(raw, 20, 40, 100) }, -1);
+        }
+        // This fixture advertises exactly the old neutral prefix: the original
+        // tuple is valid, while an actual change must preserve that context.
+        assert!(api.struct_size as usize >= size_of::<AsyncDescriptor>());
+        let before = peer.observe().unwrap();
+        let raw = std::ptr::from_mut(&mut peer).cast();
+        let set = api.peer_set_private_jitter;
+        assert_eq!(unsafe { set(raw, minimum, initial, maximum) }, 0);
+        assert_eq!(unsafe { set(raw, 20, 20, 40) }, -1);
+        let after = peer.observe().unwrap();
+        assert_eq!(
+            (
+                after.jitter_queued_packets,
+                after.jitter_buffered_span_samples,
+                after.jitter_limit_resets,
+            ),
+            (
+                before.jitter_queued_packets,
+                before.jitter_buffered_span_samples,
+                before.jitter_limit_resets,
+            )
+        );
+        assert_eq!(
+            jitter.policy(),
+            (minimum * 8, initial * 8, maximum * 8, 160)
+        );
+    } else {
+        unsafe { peer.configure_jitter(jitter.descriptor()) }.unwrap();
+        assert_eq!(jitter.policy(), (160, 320, 800, 160));
+    }
     assert_eq!(
         peer.send_prepared_audio(&[], 0, 0).unwrap(),
         crate::client::MediaSend::Accepted
@@ -380,6 +462,7 @@ fn configured_provider_dial_uses_the_listener_and_retirement_fences_retained_med
             .is_err()
     );
     assert!(peer.send_dtmf(b'9').is_err());
+    assert!(peer.set_private_jitter([20, 40, 100]).is_err());
     // Local protocol cleanup remains available after admission/media retirement.
     peer.hangup().unwrap();
     drop(peer);
@@ -390,8 +473,28 @@ fn configured_provider_dial_uses_the_listener_and_retirement_fences_retained_med
 
 #[test]
 fn provider_incoming_authenticates_nonnumeric_caller_then_uses_the_common_dynamic_media_owner() {
+    use crate::client::{DialError, IaxPeer};
     use crate::server::ListenerEvent;
     use crate::session::{CallSetupResponse, OutboundCallSetup};
+    use std::{ffi::c_void, ptr, sync::mpsc};
+
+    struct AttachedCheck {
+        peer: *mut IaxPeer,
+        done: mpsc::SyncSender<(bool, Result<(), DialError>)>,
+    }
+
+    unsafe extern "C" fn check_attached(context: *mut c_void) -> i32 {
+        let check = unsafe { &*context.cast::<AttachedCheck>() };
+        let peer = unsafe { &mut *check.peer };
+        let jitter = crate::jitter::fixture::Fixture::new();
+        let refused = matches!(
+            unsafe { peer.configure_private_jitter(jitter.descriptor(), [20, 40, 100]) },
+            Err(DialError::InvalidOptions)
+        );
+        let _ = check.done.send((refused, peer.hangup()));
+        -1
+    }
+
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -406,7 +509,8 @@ fn provider_incoming_authenticates_nonnumeric_caller_then_uses_the_common_dynami
         Some(catalog()),
     )
     .unwrap();
-    listener.enable_async(runtime()).unwrap();
+    let mut runtime_owner = runtime();
+    listener.enable_async(Arc::clone(&runtime_owner)).unwrap();
     let bound = listener.local_addr().unwrap();
     let remote_owner = thread::spawn(move || {
         let mut setup = OutboundCallSetup::new(
@@ -583,7 +687,36 @@ fn provider_incoming_authenticates_nonnumeric_caller_then_uses_the_common_dynami
         }
         thread::yield_now();
     }
-    peer.hangup().unwrap();
+    // The authenticated peer has no playout. Only the attached owner may
+    // attempt initial configuration and send the fixture's final HANGUP.
+    peer.ensure_provider_live().unwrap();
+    assert!(matches!(peer.observe(), Err(DialError::InvalidOptions)));
+    let api = unsafe { &*crate::async_ffi::rptadv_iax2_async_descriptor_v1() };
+    let (done, finished) = mpsc::sync_channel(1);
+    let mut check = AttachedCheck {
+        peer: ptr::from_mut(&mut peer),
+        done,
+    };
+    let mut registration = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (api.peer_attach)(
+                ptr::from_mut(&mut runtime_owner).cast(),
+                check.peer.cast(),
+                Some(check_attached),
+                ptr::from_mut(&mut check).cast(),
+                &mut registration,
+            )
+        },
+        0
+    );
+    assert!(!registration.is_null());
+    let result = finished.recv_timeout(Duration::from_secs(2));
+    unsafe { (api.peer_detach)(registration) };
+    let (refused, hangup) = result.unwrap();
+    assert!(refused);
+    hangup.unwrap();
+    assert!(matches!(peer.observe(), Err(DialError::InvalidOptions)));
     drop(peer);
     listener
         .poll_accounts(1000, |_, _, _| false, |_| false)
