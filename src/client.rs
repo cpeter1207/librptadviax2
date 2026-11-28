@@ -523,10 +523,10 @@ impl IaxPeer {
         delays_ms: [u32; 3],
     ) -> Result<(), DialError> {
         self.ensure_provider_live()?;
-        if self.provider_ownership.is_none()
+        if self.sample_rate_hz() != 8000
+            || self.provider_ownership.is_none()
             || self.async_attached
             || self.playout.is_some()
-            || self.sample_rate_hz() != 8000
         {
             return Err(DialError::InvalidOptions);
         }

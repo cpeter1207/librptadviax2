@@ -418,8 +418,25 @@ fn exercise_registered_dial(policy: Option<[u32; 3]>) {
         }
         // This fixture advertises exactly the old neutral prefix: the original
         // tuple is valid, while an actual change must preserve that context.
-        assert!(peer.set_private_jitter([minimum, initial, maximum]).is_ok());
-        assert!(peer.set_private_jitter([20, 20, 40]).is_err());
+        assert!(api.struct_size as usize >= size_of::<AsyncDescriptor>());
+        let before = peer.observe().unwrap();
+        let raw = std::ptr::from_mut(&mut peer).cast();
+        let set = api.peer_set_private_jitter;
+        assert_eq!(unsafe { set(raw, minimum, initial, maximum) }, 0);
+        assert_eq!(unsafe { set(raw, 20, 20, 40) }, -1);
+        let after = peer.observe().unwrap();
+        assert_eq!(
+            (
+                after.jitter_queued_packets,
+                after.jitter_buffered_span_samples,
+                after.jitter_limit_resets,
+            ),
+            (
+                before.jitter_queued_packets,
+                before.jitter_buffered_span_samples,
+                before.jitter_limit_resets,
+            )
+        );
         assert_eq!(
             jitter.policy(),
             (minimum * 8, initial * 8, maximum * 8, 160)
@@ -456,8 +473,28 @@ fn exercise_registered_dial(policy: Option<[u32; 3]>) {
 
 #[test]
 fn provider_incoming_authenticates_nonnumeric_caller_then_uses_the_common_dynamic_media_owner() {
+    use crate::client::{DialError, IaxPeer};
     use crate::server::ListenerEvent;
     use crate::session::{CallSetupResponse, OutboundCallSetup};
+    use std::{ffi::c_void, ptr, sync::mpsc};
+
+    struct AttachedCheck {
+        peer: *mut IaxPeer,
+        done: mpsc::SyncSender<(bool, Result<(), DialError>)>,
+    }
+
+    unsafe extern "C" fn check_attached(context: *mut c_void) -> i32 {
+        let check = unsafe { &*context.cast::<AttachedCheck>() };
+        let peer = unsafe { &mut *check.peer };
+        let jitter = crate::jitter::fixture::Fixture::new();
+        let refused = matches!(
+            unsafe { peer.configure_private_jitter(jitter.descriptor(), [20, 40, 100]) },
+            Err(DialError::InvalidOptions)
+        );
+        let _ = check.done.send((refused, peer.hangup()));
+        -1
+    }
+
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -472,7 +509,8 @@ fn provider_incoming_authenticates_nonnumeric_caller_then_uses_the_common_dynami
         Some(catalog()),
     )
     .unwrap();
-    listener.enable_async(runtime()).unwrap();
+    let mut runtime_owner = runtime();
+    listener.enable_async(Arc::clone(&runtime_owner)).unwrap();
     let bound = listener.local_addr().unwrap();
     let remote_owner = thread::spawn(move || {
         let mut setup = OutboundCallSetup::new(
@@ -649,7 +687,36 @@ fn provider_incoming_authenticates_nonnumeric_caller_then_uses_the_common_dynami
         }
         thread::yield_now();
     }
-    peer.hangup().unwrap();
+    // The authenticated peer has no playout. Only the attached owner may
+    // attempt initial configuration and send the fixture's final HANGUP.
+    peer.ensure_provider_live().unwrap();
+    assert!(matches!(peer.observe(), Err(DialError::InvalidOptions)));
+    let api = unsafe { &*crate::async_ffi::rptadv_iax2_async_descriptor_v1() };
+    let (done, finished) = mpsc::sync_channel(1);
+    let mut check = AttachedCheck {
+        peer: ptr::from_mut(&mut peer),
+        done,
+    };
+    let mut registration = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (api.peer_attach)(
+                ptr::from_mut(&mut runtime_owner).cast(),
+                check.peer.cast(),
+                Some(check_attached),
+                ptr::from_mut(&mut check).cast(),
+                &mut registration,
+            )
+        },
+        0
+    );
+    assert!(!registration.is_null());
+    let result = finished.recv_timeout(Duration::from_secs(2));
+    unsafe { (api.peer_detach)(registration) };
+    let (refused, hangup) = result.unwrap();
+    assert!(refused);
+    hangup.unwrap();
+    assert!(matches!(peer.observe(), Err(DialError::InvalidOptions)));
     drop(peer);
     listener
         .poll_accounts(1000, |_, _, _| false, |_| false)

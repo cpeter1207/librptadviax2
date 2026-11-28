@@ -210,6 +210,8 @@ int main(int argc, char **argv)
 		!async->peer_wake || !async->peer_set_deadline ||
 		async->runtime_create(&runtime) != 0 || !runtime ||
 		async->peer_configure_jitter(NULL, NULL) != -1 ||
+		!async->peer_configure_private_jitter ||
+		async->peer_configure_private_jitter(NULL, NULL, 20, 40, 100) != -1 ||
 		!async->peer_set_private_jitter || async->peer_set_private_jitter(NULL, 20, 40, 100) != -1 ||
 		!async->peer_set_ordinary_jitter || async->peer_set_ordinary_jitter(NULL, 20, 40, 100) != -1 ||
 		async->server_enable(runtime, NULL) != -1 ||
