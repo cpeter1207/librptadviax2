@@ -1972,3 +1972,27 @@ fn receipt_cutoff_helper_accepts_real_untimed_peer_and_receipt() {
     assert!(!peer.timed.enabled);
     assert!(!peer.receipt_before_timed_cutoff(Some(receipt)));
 }
+
+#[test]
+fn cancellation_before_new_leaves_the_dedicated_socket_silent() {
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    let result = crate::client::dial_new_transport(
+        crate::client::CallRequest {
+            remote: receiver.local_addr().unwrap(),
+            local_call: 17,
+            secret: "",
+            timeout: std::time::Duration::from_secs(2),
+        },
+        &[],
+        None,
+        None,
+        Some(&std::sync::atomic::AtomicBool::new(true)),
+        |_| panic!("cancelled dial promoted"),
+    );
+    assert!(matches!(result, Err(super::DialError::Hangup)));
+    assert_eq!(
+        receiver.recv_from(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

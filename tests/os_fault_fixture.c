@@ -57,6 +57,8 @@ int rptadv_test_fail_syscall(unsigned selection) {
   case 3: target = SYS_timerfd_create; break;
   case 4: target = SYS_setsockopt; break;
   case 5: target = SYS_timerfd_settime; break;
+  case 7: target = SYS_clone; break;
+  case 8: target = SYS_clone3; break;
   default: target = SYS_recvmsg; break;
   }
   struct sock_filter rules[] = {

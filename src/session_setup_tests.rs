@@ -639,6 +639,7 @@ fn sends_local_hangup_and_marks_the_call_ended() {
         .receive(&incoming(IaxCommand::Accept, 0, 1, &payload), 10, "unused")
         .unwrap();
 
+    assert!(setup.cancel_pending(19).is_none());
     let packet = setup.send_hangup(20).unwrap();
     let frame = parse_full_frame_packet(&packet).unwrap();
     assert_eq!(
