@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /** @file rptadv_iax2_client.h
  * @brief Versioned C ABI for provider-backed standalone IAX2 media.
  */
