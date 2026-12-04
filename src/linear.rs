@@ -15,6 +15,10 @@ use std::time::Instant;
 mod bridge;
 use bridge::{HOST_RATE, Receive, Transmit};
 
+#[cfg(test)]
+#[path = "linear_tests.rs"]
+mod tests;
+
 const SAMPLING_RATE_IE: u8 = 41;
 const VARIABLE_IE: u8 = 52;
 const NAMESPACE: &[u8] = b"RPTADV_SLIN_V1=";
