@@ -109,6 +109,7 @@ fn fractional_pcm_checks_frame_sizes_and_preserves_the_wire_cursor() {
     media.sent(u32::MAX - 9, u32::MAX - 100, 123);
     assert_eq!(media.sample_start(0), 22);
     media.reset().unwrap();
+    media.reset_receive();
     assert_eq!(media.sample_start(0), 0);
 
     let mut packet = vec![0; 4 + 123 * 2];
@@ -150,6 +151,7 @@ fn low_rate_receive_keeps_capture_time_and_reports_bounded_gaps() {
     assert!(!media.has_pending_receive());
 
     media.receive_gap(90);
+    assert!(media.has_pending_receive());
     for count in [160, 20] {
         let (event, time) = media.pull_receive(&mut []).unwrap().unwrap();
         assert!(matches!(event, IaxPeerEvent::Gap(frames) if frames == count));
@@ -195,4 +197,13 @@ fn a_low_rate_flush_preserves_buffered_samples_on_an_output_retry() {
         .unwrap();
     assert!(matches!(drained.status, Status::Complete));
     assert_eq!((drained.source_start_frames, drained.encoded_bytes), (4, 0));
+    media
+        .encode(&mut stream.encoder, &[1.0, 1.0], &mut encoded, false)
+        .unwrap();
+    media.reset().unwrap();
+    let reset = media
+        .encode(&mut stream.encoder, &[0.0; 80], &mut encoded, false)
+        .unwrap();
+    assert_eq!((reset.source_start_frames, reset.source_frames), (0, 80));
+    assert!(encoded.iter().all(|&byte| byte == 0));
 }

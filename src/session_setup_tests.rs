@@ -48,6 +48,19 @@ fn linear_extension_accepts_only_a_confirmed_exact_rate_without_standard_fallbac
         ),
         Err(CallSetupError::UnacceptedFormat { format: anchor })
     );
+    let mut wrong_codec = Vec::new();
+    crate::formats::append_formats(&mut wrong_codec, OFFERED_FORMAT, None);
+    crate::linear::append(&mut wrong_codec, crate::linear::Exchange::Accept, 48000);
+    assert_eq!(
+        setup.receive(
+            &incoming(IaxCommand::Accept, 0, 1, &wrong_codec),
+            10,
+            "unused"
+        ),
+        Err(CallSetupError::UnacceptedFormat {
+            format: OFFERED_FORMAT
+        })
+    );
     let mut extended = legacy;
     extended.extend_from_slice(
         &serialize_information_elements(&[

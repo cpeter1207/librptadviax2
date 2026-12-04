@@ -81,6 +81,100 @@ fn ordered_catalog_validates_inputs_and_retains_codec_owners() {
 }
 
 #[test]
+fn exact_rate_catalogs_preserve_order_and_reject_invalid_fallbacks() {
+    use crate::information_elements::parse_information_elements;
+
+    let select = DESCRIPTOR.select_catalog_with_linear_rates.unwrap();
+    let directory = PathBuf::from(std::env::var_os("RPTADV_CODEC_DIR").unwrap_or_default());
+    let codecs = CodecCatalog::load(&[ProviderSelection {
+        path: directory.join("librptadv_codec_pcm.so.1"),
+        profiles: vec![ProfileId::Pcm16],
+    }])
+    .unwrap();
+    let base = Arc::new(FormatCatalog::new(Arc::new(codecs), &[ProfileId::Pcm16]).unwrap());
+    let source = ptr::from_ref(&base).cast::<c_void>();
+    let rate = |rate_hz, before_standard| rptadv_iax2_linear_rate_v1 {
+        rate_hz,
+        before_standard,
+    };
+    let rates = [rate(48000, 0), rate(12345, 0)];
+    let mut output = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            select(
+                source,
+                ptr::null(),
+                0,
+                rates.as_ptr(),
+                rates.len(),
+                &mut output,
+            )
+        },
+        0
+    );
+    let catalog = unsafe { clone_catalog(output) }.unwrap();
+    let mut payload = Vec::new();
+    catalog.append_codec_preferences(&mut payload);
+    assert!(payload.is_empty());
+    catalog.append_linear_offer(&mut payload);
+    let elements = parse_information_elements(&payload).unwrap();
+    assert_eq!(
+        crate::linear::parse_offer(&elements).unwrap(),
+        [48000, 12345]
+    );
+    unsafe { close_catalog(output) };
+
+    let profile = ProfileId::Pcm16 as u32;
+    for invalid in [
+        vec![rate(0, 0)],
+        vec![rate(48001, 0)],
+        vec![rate(48000, 2)],
+        vec![rate(48000, 0), rate(48000, 1)],
+        vec![rate(48000, 1), rate(12345, 0)],
+        (30000..30100).map(|hz| rate(hz, 0)).collect(),
+    ] {
+        output = ptr::dangling_mut::<c_void>();
+        assert_eq!(
+            unsafe {
+                select(
+                    source,
+                    &profile,
+                    1,
+                    invalid.as_ptr(),
+                    invalid.len(),
+                    &mut output,
+                )
+            },
+            -1
+        );
+        assert!(output.is_null());
+    }
+    for count in [1, 48001] {
+        output = ptr::dangling_mut::<c_void>();
+        assert_eq!(
+            unsafe { select(source, &profile, 1, ptr::null(), count, &mut output) },
+            -1
+        );
+        assert!(output.is_null());
+    }
+    output = ptr::dangling_mut::<c_void>();
+    assert_eq!(
+        unsafe {
+            select(
+                test_catalog(),
+                ptr::null(),
+                0,
+                rates.as_ptr(),
+                rates.len(),
+                &mut output,
+            )
+        },
+        -1
+    );
+    assert!(output.is_null());
+}
+
+#[test]
 fn released_48byte_bind_options_remain_readable_and_partial_account_tails_reject() {
     #[repr(C)]
     struct Released {
@@ -2196,6 +2290,8 @@ fn negotiated_format_tail_is_nonmutating_for_g711_and_other_ordinary_profiles() 
     );
     let query = unsafe { (*descriptor.cast::<QueryDescriptor>()).query }.unwrap();
     assert_eq!(unsafe { query(ptr::null()) }, 0);
+    let linear_rate = DESCRIPTOR.negotiated_linear_rate_hz.unwrap();
+    assert_eq!(unsafe { linear_rate(ptr::null()) }, 0);
     for (profile, format) in [
         (ProfileId::G711Mu, 4),
         (ProfileId::G711A, 8),
@@ -2204,6 +2300,7 @@ fn negotiated_format_tail_is_nonmutating_for_g711_and_other_ordinary_profiles() 
     ] {
         let (peer, server, _) = establish_profile(profile);
         assert_eq!(unsafe { query(peer) }, format);
+        assert_eq!(unsafe { linear_rate(peer) }, 0);
         assert_eq!(
             unsafe { send_text(peer, b"query leaves ASL intact".as_ptr(), 22) },
             0
