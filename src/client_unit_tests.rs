@@ -726,6 +726,7 @@ fn linked_peer(remote: SocketAddr) -> IaxPeer {
         remote_call: 5678,
         format: IAX_FORMAT_ULAW,
         codecs: None,
+        linear_pcm: None,
         connected_at: Instant::now(),
         setup: OutboundCallSetup::for_inbound_call(1234, 5678).unwrap(),
         pending_reliable: VecDeque::new(),
@@ -748,6 +749,146 @@ fn linked_peer(remote: SocketAddr) -> IaxPeer {
     };
     peer.compose_codec(crate::ffi::test_peer_catalog()).unwrap();
     peer
+}
+
+fn linear_catalog() -> crate::formats::FormatCatalog {
+    use crate::codec::providers::{CodecCatalog, ProfileId, ProviderSelection};
+    use crate::formats::FormatCatalog;
+    use std::{path::PathBuf, sync::Arc};
+
+    let directory = PathBuf::from(std::env::var_os("RPTADV_CODEC_DIR").unwrap_or_default());
+    let codecs = CodecCatalog::load(&[ProviderSelection {
+        path: directory.join("librptadv_codec_pcm.so.1"),
+        profiles: vec![ProfileId::Pcm16],
+    }])
+    .unwrap();
+    FormatCatalog::new(Arc::new(codecs), &[ProfileId::Pcm16]).unwrap()
+}
+
+#[test]
+fn low_linear_extension_exposes_an_eight_khz_host_boundary() {
+    let mut peer = linked_peer("127.0.0.1:12345".parse().unwrap());
+    peer.compose_linear(&linear_catalog(), 187).unwrap();
+    assert_eq!(peer.negotiated_linear_rate_hz(), 187);
+    assert_eq!(peer.sample_rate_hz(), 8000);
+}
+
+#[test]
+fn linear_peer_sends_exact_sample_cursor_and_rejects_legacy_audio() {
+    use super::MediaSend;
+
+    let remote = UdpSocket::bind("127.0.0.1:0").unwrap();
+    remote
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut peer = linked_peer(remote.local_addr().unwrap());
+    peer.compose_linear(&linear_catalog(), 4000).unwrap();
+    let source = [0.25; 80];
+    let mut encoded = [0; 960];
+    assert!(matches!(
+        peer.send_ulaw(&source, 100),
+        Err(DialError::InvalidOptions)
+    ));
+    assert!(matches!(
+        peer.send_prepared_ulaw(&[0xff; 80], 100),
+        Err(DialError::InvalidOptions)
+    ));
+    peer.prepare_audio(&source[..40], &mut encoded, false)
+        .unwrap();
+    peer.reset_encoder().unwrap();
+    let prepared = peer.prepare_audio(&source, &mut encoded, false).unwrap();
+    assert_eq!((prepared.encoded_bytes, prepared.packet_frames), (80, 80));
+    let payload = &encoded[..prepared.encoded_bytes as usize];
+    assert!(matches!(
+        peer.send_prepared_audio(payload, 79, 100),
+        Err(DialError::InvalidOptions)
+    ));
+    assert_eq!(
+        peer.send_prepared_audio(payload, 80, 100).unwrap(),
+        MediaSend::Accepted
+    );
+    let mut packet = [0; 1500];
+    let count = remote.recv(&mut packet).unwrap();
+    let frame = crate::protocol::parse_full_frame_packet(&packet[..count]).unwrap();
+    assert_eq!(&frame.payload[..4], &400_u32.to_be_bytes());
+    assert_eq!(&frame.payload[4..], payload);
+
+    let fault = SendFault::set(remote.local_addr().unwrap(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(
+        peer.send_prepared_audio(payload, 80, 110).unwrap(),
+        MediaSend::WouldBlock
+    );
+    drop(fault);
+    assert_eq!(
+        peer.send_prepared_audio(payload, 80, 111).unwrap(),
+        MediaSend::Accepted
+    );
+    let count = remote.recv(&mut packet).unwrap();
+    assert_eq!(count, 8 + payload.len());
+    assert_eq!(&packet[4..8], &440_u32.to_be_bytes());
+    assert_eq!(&packet[8..count], payload);
+}
+
+#[test]
+fn low_linear_peer_reports_host_sized_gaps_without_writing_samples() {
+    let fixture = crate::jitter::fixture::Fixture::new();
+    let mut peer = linked_peer("127.0.0.1:4567".parse().unwrap());
+    peer.compose_linear(&linear_catalog(), 4000).unwrap();
+    unsafe { peer.configure_jitter(fixture.descriptor()) }.unwrap();
+    let mut pcm = [42.0; 160];
+    assert_eq!(
+        peer.release_voice(
+            &[0; 2],
+            Instant::now(),
+            super::VoiceInput {
+                timestamp: 0,
+                offset: 0,
+                length: 2,
+                mini: true
+            },
+            &mut pcm
+        )
+        .unwrap(),
+        super::IaxPeerEvent::None
+    );
+    fixture.gap(0, 1000, 20, true);
+    assert_eq!(
+        peer.poll_event(&mut pcm, &mut []).unwrap(),
+        super::IaxPeerEvent::Gap(40)
+    );
+    assert_eq!(pcm, [42.0; 160]);
+}
+
+#[test]
+fn low_linear_peer_retires_expired_audio_at_its_extended_deadline() {
+    use super::{IaxPeerEvent, SourceTimeInput};
+    use crate::source_time::{Receipt, Span};
+
+    let mut peer = linked_peer("127.0.0.1:4567".parse().unwrap());
+    peer.compose_linear(&linear_catalog(), 1).unwrap();
+    let input = SourceTimeInput {
+        host_clock_epoch: 1,
+        reference_now_ns: 5_000_000_000,
+        acknowledged_media_epoch: 1,
+    };
+    let mut pcm = [42.0; 160];
+    let first = peer.poll_timed(&mut pcm, &mut [], input).unwrap();
+    assert_eq!(first.media_epoch, 1);
+    let instant = Instant::now() - Duration::from_millis(1500);
+    peer.linear_pcm
+        .as_mut()
+        .unwrap()
+        .receive_audio(&[0.25], Span::new(Some(Receipt { instant })));
+    assert_eq!(
+        peer.timed_deadline(),
+        Some(instant + Duration::from_millis(1100))
+    );
+    let expired = peer.poll_timed(&mut pcm, &mut [], input).unwrap();
+    assert_eq!(expired.event, IaxPeerEvent::None);
+    assert_eq!(expired.media_epoch, 2);
+    assert!(expired.discontinuity);
+    assert_eq!(pcm, [42.0; 160]);
+    assert!(peer.timed_deadline().is_none());
 }
 
 fn shared_peer(remote: SocketAddr) -> (IaxPeer, crate::ingress::IngressProducer) {

@@ -33,7 +33,7 @@ mod provider_admission;
 pub use provider_admission::{CompletedPoll, PreparedPoll};
 #[path = "server_configuration.rs"]
 mod configuration;
-pub(crate) use configuration::PreparedConfiguration;
+pub(crate) use configuration::{NumericCatalogs, PreparedConfiguration};
 
 static NEXT_INBOUND_CALL: AtomicU32 = AtomicU32::new(0);
 
@@ -128,6 +128,7 @@ pub struct InboundIaxListener {
     generation: u64,
     async_ingress: Option<ListenerIngress>,
     catalog: Option<Arc<crate::formats::FormatCatalog>>,
+    numeric_catalogs: NumericCatalogs,
     accounts: Vec<Arc<Account>>,
     life: Arc<Life>,
     legacy_admission: Arc<Life>,
@@ -333,6 +334,7 @@ impl InboundIaxListener {
             generation: 0,
             async_ingress: None,
             catalog,
+            numeric_catalogs: NumericCatalogs::default(),
             accounts: accounts
                 .iter()
                 .cloned()
@@ -403,6 +405,13 @@ impl InboundIaxListener {
 
     /// Replace local identities for future calls; established peer routes remain active.
     pub fn set_local_nodes(&mut self, local_nodes: &[String]) -> Result<(), ListenerError> {
+        self.replace_local_nodes(local_nodes).map(drop)
+    }
+
+    pub(crate) fn replace_local_nodes(
+        &mut self,
+        local_nodes: &[String],
+    ) -> Result<Option<NumericCatalogs>, ListenerError> {
         if self.configuration_reserved {
             return Err(ListenerError::Provider(AccountError::Busy));
         }
@@ -413,9 +422,14 @@ impl InboundIaxListener {
         if self.local_nodes != local_nodes {
             self.legacy_admission.retire();
             self.legacy_admission = Life::new();
+            let retired = self
+                .numeric_catalogs
+                .retained_for(local_nodes)
+                .map(|catalogs| std::mem::replace(&mut self.numeric_catalogs, catalogs));
             self.local_nodes = local_nodes.to_vec();
+            return Ok(retired);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Atomically replace validated copied accounts, retiring each changed owner.
@@ -804,6 +818,16 @@ pub(crate) mod configuration_test_support {
             server: listener.life.clone(),
             nodes: listener.local_nodes.clone(),
         }
+    }
+    pub(crate) fn numeric_mask(
+        listener: &InboundIaxListener,
+        local: &str,
+        remote: &str,
+    ) -> Option<u64> {
+        listener
+            .numeric_catalogs
+            .get(local, remote)
+            .map(|catalog| catalog.advertised_mask())
     }
     impl Snapshot {
         pub(crate) fn account_live(&self, index: usize) -> bool {

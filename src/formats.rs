@@ -2,26 +2,30 @@
 use crate::{
     codec::providers::{CodecCatalog, ProfileId},
     information_elements::InformationElement,
+    linear::{self, Exchange},
 };
 use std::sync::Arc;
 
-const FORMATS: [(ProfileId, u8); 16] = [
-    (ProfileId::G723, 0),
-    (ProfileId::GsmFr, 1),
-    (ProfileId::G711Mu, 2),
-    (ProfileId::G711A, 3),
-    (ProfileId::G726Aal2, 4),
-    (ProfileId::Dialogic, 5),
-    (ProfileId::Pcm8, 6),
-    (ProfileId::Lpc10, 7),
-    (ProfileId::G729, 8),
-    (ProfileId::Speex, 9),
-    (ProfileId::Ilbc, 10),
-    (ProfileId::G726, 11),
-    (ProfileId::G722, 12),
-    (ProfileId::Pcm16, 15),
-    (ProfileId::Speex16, 33),
-    (ProfileId::Opus, 34),
+const CODEC_PREFERENCES_IE: u8 = 45;
+// Each row has the format bit and the separate one-based position in the
+// Asterisk iax2_supported_formats table used by CODEC PREFS.
+pub(crate) const FORMATS: [(ProfileId, u8, u8); 16] = [
+    (ProfileId::G723, 0, 1),
+    (ProfileId::GsmFr, 1, 2),
+    (ProfileId::G711Mu, 2, 3),
+    (ProfileId::G711A, 3, 4),
+    (ProfileId::G726Aal2, 4, 13),
+    (ProfileId::Dialogic, 5, 6),
+    (ProfileId::Pcm8, 6, 7),
+    (ProfileId::Lpc10, 7, 8),
+    (ProfileId::G729, 8, 9),
+    (ProfileId::Speex, 9, 10),
+    (ProfileId::Ilbc, 10, 12),
+    (ProfileId::G726, 11, 5),
+    (ProfileId::G722, 12, 14),
+    (ProfileId::Pcm16, 15, 15),
+    (ProfileId::Speex16, 33, 11),
+    (ProfileId::Opus, 34, 37),
 ];
 
 /// Protocol format bits, not neutral codec IDs. Deferred formats have no mapping.
@@ -114,6 +118,8 @@ pub enum NegotiationError {
     Missing(ProfileId),
     /// A profile appears twice in host preference order.
     Duplicate(ProfileId),
+    /// The requested signed-linear cadence or priority is invalid.
+    InvalidLinearRate,
     /// Peer and host have no selected format in common.
     NoCommonFormat,
 }
@@ -121,10 +127,72 @@ pub enum NegotiationError {
 pub struct FormatCatalog {
     codecs: Arc<CodecCatalog>,
     preference: Vec<ProfileId>,
+    ordered_offer: bool,
+    linear_rates: Vec<LinearRate>,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct LinearRate {
+    pub(crate) rate_hz: u32,
+    pub(crate) before_standard: u32,
+}
+
 impl FormatCatalog {
     /// Validate host policy off audio, retaining mu-law first when selected.
     pub fn new(codecs: Arc<CodecCatalog>, order: &[ProfileId]) -> Result<Self, NegotiationError> {
+        let mut catalog = Self::ordered(codecs, order)?;
+        catalog
+            .preference
+            .sort_by_key(|id| *id != ProfileId::G711Mu);
+        catalog.ordered_offer = false;
+        Ok(catalog)
+    }
+
+    pub(crate) fn select_order(&self, order: &[ProfileId]) -> Result<Self, NegotiationError> {
+        self.select_with_linear_rates(order, Vec::new())
+    }
+
+    pub(crate) fn select_with_linear_rates(
+        &self,
+        order: &[ProfileId],
+        linear_rates: Vec<LinearRate>,
+    ) -> Result<Self, NegotiationError> {
+        if let Some(&id) = order.iter().find(|id| !self.preference.contains(id)) {
+            return Err(NegotiationError::Missing(id));
+        }
+        let mut catalog = if order.is_empty() && !linear_rates.is_empty() {
+            Self {
+                codecs: Arc::clone(&self.codecs),
+                preference: Vec::new(),
+                ordered_offer: true,
+                linear_rates: Vec::new(),
+            }
+        } else {
+            Self::ordered(Arc::clone(&self.codecs), order)?
+        };
+        if !linear_rates.is_empty() && self.codecs.profile(ProfileId::Pcm16).is_none() {
+            return Err(NegotiationError::Missing(ProfileId::Pcm16));
+        }
+        for (position, rate) in linear_rates.iter().enumerate() {
+            if !(1..=48000).contains(&rate.rate_hz)
+                || rate.before_standard as usize > order.len()
+                || linear_rates[..position].iter().any(|prior| {
+                    rate.rate_hz == prior.rate_hz || rate.before_standard < prior.before_standard
+                })
+            {
+                return Err(NegotiationError::InvalidLinearRate);
+            }
+        }
+        if linear::alternate_rates(linear_rates.iter().skip(1).map(|rate| rate.rate_hz)).len()
+            > u8::MAX as usize
+        {
+            return Err(NegotiationError::InvalidLinearRate);
+        }
+        catalog.linear_rates = linear_rates;
+        Ok(catalog)
+    }
+
+    fn ordered(codecs: Arc<CodecCatalog>, order: &[ProfileId]) -> Result<Self, NegotiationError> {
         if order.is_empty() {
             return Err(NegotiationError::Empty);
         }
@@ -138,8 +206,12 @@ impl FormatCatalog {
             }
             preference.push(id);
         }
-        preference.sort_by_key(|id| *id != ProfileId::G711Mu);
-        Ok(Self { codecs, preference })
+        Ok(Self {
+            codecs,
+            preference,
+            ordered_offer: true,
+            linear_rates: Vec::new(),
+        })
     }
     /// Configured phone providers deliberately expose only PCMU/PCMA at 8 kHz.
     /// Numeric ASL and the independent generic client retain their original catalog.
@@ -164,7 +236,52 @@ impl FormatCatalog {
         (!preference.is_empty()).then(|| Self {
             codecs: self.codecs.clone(),
             preference,
+            ordered_offer: false,
+            linear_rates: Vec::new(),
         })
+    }
+
+    pub(crate) fn append_codec_preferences(&self, payload: &mut Vec<u8>) {
+        if self.ordered_offer && !self.preference.is_empty() {
+            payload.extend_from_slice(&[CODEC_PREFERENCES_IE, self.preference.len() as u8]);
+            payload.extend(self.preference.iter().map(|id| {
+                let position = FORMATS
+                    .iter()
+                    .find(|entry| entry.0 == *id)
+                    .expect("validated format profile")
+                    .2;
+                b'A' + position
+            }));
+        }
+    }
+
+    pub(crate) fn append_linear_offer(&self, payload: &mut Vec<u8>) {
+        if let Some(rate) = self.linear_rates.first() {
+            linear::append(payload, Exchange::Offer, rate.rate_hz as u16);
+            let alternatives =
+                linear::alternate_rates(self.linear_rates.iter().skip(1).map(|rate| rate.rate_hz));
+            linear::append_alternates(payload, &alternatives);
+        }
+    }
+
+    pub(crate) fn select_inbound(&self, offered: u64, rates: &[u16]) -> Option<(u64, Option<u16>)> {
+        let standard = self
+            .preference
+            .iter()
+            .enumerate()
+            .map(|(position, &id)| (position, IaxFormat::for_profile(id).0))
+            .find(|(_, format)| offered & format != 0);
+        if let Some(choice) = self
+            .linear_rates
+            .iter()
+            .find(|choice| rates.contains(&(choice.rate_hz as u16)))
+            .filter(|choice| {
+                standard.is_none_or(|(index, _)| choice.before_standard as usize <= index)
+            })
+        {
+            return Some((linear::FORMAT, Some(choice.rate_hz as u16)));
+        }
+        standard.map(|(_, format)| (format, None))
     }
 
     /// Retained neutral provider catalog; codec state remains per connection.

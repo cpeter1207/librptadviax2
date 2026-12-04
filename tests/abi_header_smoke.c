@@ -53,6 +53,13 @@ _Static_assert(offsetof(struct rptadv_iax2_client_descriptor_v2, retire_egress) 
 _Static_assert(sizeof(struct rptadv_iax2_timed_send_v1) == 24, "timed send record layout");
 _Static_assert(offsetof(struct rptadv_iax2_client_descriptor_v2, negotiated_format) == 160,
     "negotiated format query must preserve the released160 prefix");
+_Static_assert(offsetof(struct rptadv_iax2_client_descriptor_v2, select_catalog) == 168,
+    "ordered catalog selection must preserve the released 168-byte prefix");
+_Static_assert(offsetof(struct rptadv_iax2_client_descriptor_v2, select_catalog_with_linear_rates) == 176,
+    "extended selection must follow ordinary catalog selection");
+_Static_assert(offsetof(struct rptadv_iax2_client_descriptor_v2, negotiated_linear_rate_hz) == 184,
+    "extended negotiated rate query tail order");
+_Static_assert(sizeof(struct rptadv_iax2_linear_rate_v1) == 8, "linear rate row stride");
 
 _Static_assert(offsetof(struct rptadv_iax2_server_descriptor_v2, prepare_configuration_batch) == 88,
     "prepared configuration must preserve released88 prefix");
@@ -62,6 +69,12 @@ _Static_assert(offsetof(struct rptadv_iax2_server_descriptor_v2, destroy_configu
     "configuration destroy tail order");
 _Static_assert(sizeof(struct rptadv_iax2_configuration_entry_v1) == 48,
     "configuration entry stride");
+_Static_assert(sizeof(struct rptadv_iax2_configuration_entry_v2) == 64,
+    "configuration entry v2 stride");
+_Static_assert(sizeof(struct rptadv_iax2_numeric_catalog_v1) == 40,
+    "per-peer catalog row stride");
+_Static_assert(offsetof(struct rptadv_iax2_server_descriptor_v2, prepare_configuration_batch_with_catalogs) == 112,
+    "per-peer codecs preserve the released 112-byte server prefix");
 
 static void *open_catalog(void)
 {

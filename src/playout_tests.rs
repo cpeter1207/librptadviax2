@@ -21,8 +21,10 @@ fn accepted_original_receipts_have_a_separate_bounded_metadata_budget() {
         let (_, _, receipt) = clock.receive(&receiver, &mut payload).unwrap();
         let receipt = receipt.unwrap();
         let result = playout.put_received(
-            index * 20,
-            false,
+            MediaPosition::Iax {
+                timestamp: index * 20,
+                mini: false,
+            },
             receipt.instant,
             &payload,
             None,
@@ -51,6 +53,31 @@ fn provider_decoder(
     }])
     .unwrap();
     crate::codec::stream::Stream::open(&catalog, id).unwrap()
+}
+
+#[test]
+fn extended_linear_sample_cursor_retains_packet_positions_across_a_lost_wrap_packet() {
+    let fixture = Fixture::new();
+    let origin = Instant::now();
+    let jitter = unsafe { Jitter::new_at_rate(fixture.descriptor(), 12345, 123) }.unwrap();
+    let mut playout = Playout::new_at_rate(jitter, origin, 12345);
+    let stream = provider_decoder("pcm", crate::codec::providers::ProfileId::Pcm16);
+    let pcm = [0; 246];
+    for position in [u32::MAX - 122, 124, 0] {
+        playout
+            .put_received(
+                MediaPosition::Linear(position),
+                origin,
+                &pcm,
+                Some(&stream.decoder),
+                None,
+            )
+            .unwrap();
+    }
+    let packets = fixture.puts();
+    assert_eq!(packets[0].1, 123);
+    assert_eq!(packets[1].0 - packets[0].0, 247);
+    assert_eq!(packets[1].0 - packets[2].0, 124);
 }
 
 #[test]

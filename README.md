@@ -5,6 +5,42 @@ construction/parsing separate from network I/O and codec adapters. Codec
 implementations belong in adapters that use released libraries where available;
 this project does not implement audio codecs.
 
+Client ABI2 callers can check the 176-byte table prefix for the optional
+`select_catalog` operation. An ordered subset retains its own reference to the
+source catalog's verified codec providers. Numeric calls using the selected
+catalog advertise exactly its codecs and order in FORMAT, CAPABILITY, and
+CODEC PREFS. Released callers using `open_catalog` keep the original µ-law-first
+policy. The negotiated format query reports the peer's accepted codec.
+
+### Extended signed-linear media
+
+Opt-in peers can agree on exact linear PCM rates. The client catalog selection
+tail takes ordered standard codec IDs and extended-rate rows. Each rate row
+records its priority by the number of standard entries ahead of it. The first
+extended rate travels in the two-octet, big-endian `SAMPLINGRATE` IE (41).
+`VARIABLE` IE (52) contains `RPTADV_SLIN_V1=offer`. When other rates are
+configured, a second variable `RPTADV_SLIN_RATES_V1=` gives the remaining
+ordered decimal rates separated by commas and bounded by the IE's length.
+Peers accept by returning `RPTADV_SLIN_V1=accept`, the exact chosen rate from
+that offer, and the ordinary SLIN16 subclass as an anchor. A peer that omits
+the extension must choose an independently offered standard codec. An
+extended-only offer provides no ordinary FORMAT or CAPABILITY.
+
+In a confirmed extended call, each nonempty full or mini voice payload begins
+with a four-byte big-endian first-sample cursor modulo 2³². Mono signed 16-bit
+little-endian PCM follows. Rates are integer Hz from 1 through 48,000. At rate
+`r`, a packet interval `d` is `max(10, ceil(1000 / r))` milliseconds. Packet
+`n` has `floor((n + 1) * r * d / 1000) - floor(n * r * d / 1000)` samples.
+The cursor lets the receiver place packets on an exact sample timeline despite
+millisecond timestamp quantization or packet loss. The maximum extended
+payload is 964 bytes at 48 kHz. Both endpoints must implement this extension.
+The negotiated linear-rate query returns zero for an ordinary IAX call.
+Below 8 kHz, the host PCM API still uses 8 kHz. The bridge averages the exact
+fractional input interval for each wire sample and holds received values over
+the corresponding host interval. Receive audio and gaps are delivered in
+chunks of at most 160 host samples. The reported negotiated wire rate stays
+exact.
+
 The standalone product loads this library for outbound and inbound audio links.
 The optional `dial_account` client-descriptor tail also supports ordinary outgoing
 provider calls with a separate account username, caller identity, destination and
@@ -91,6 +127,13 @@ held until the complete cohort is published. Unchanged owners keep their exact
 lifetimes. Commit or destroy consumes the token; retain all listeners and their
 DSO until then. Null consumption is harmless; a reused or invalid nonnull token
 violates the caller contract. No Rust mutex guard crosses a C return.
+
+The optional 120-byte server tail `prepare_configuration_batch_with_catalogs`
+copies a complete replacement using the 64-byte ABI2 configuration entries and
+40-byte numeric catalog rows. An exact called/calling numeric pair takes
+precedence over the optional row with both node spans empty. Unmatched calls
+use the catalog provided at bind if no default row was supplied. Existing
+admission policies and configured provider accounts retain their behavior.
 
 This is a listener transaction, not a claim about an external product's commit
 point. The consumer must finish its other fallible preparation and know whether

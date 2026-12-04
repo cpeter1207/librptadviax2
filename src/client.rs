@@ -159,6 +159,7 @@ pub struct IaxPeer {
     remote_call: u16,
     format: u64,
     codecs: Option<crate::codec::stream::Stream>,
+    linear_pcm: Option<crate::linear::Media>,
     connected_at: Instant,
     setup: OutboundCallSetup,
     pending_reliable: VecDeque<PendingReliableFrame>,
@@ -406,6 +407,12 @@ impl IaxPeer {
             .into_iter()
             .chain(playout)
             .chain(self.timed_deadline())
+            .chain(
+                self.linear_pcm
+                    .as_ref()
+                    .is_some_and(crate::linear::Media::has_pending_receive)
+                    .then_some(now),
+            )
             .min()
             .map(|deadline| {
                 if deadline <= now {
@@ -498,7 +505,10 @@ impl IaxPeer {
         if self.async_attached || self.playout.is_some() {
             return Err(DialError::InvalidOptions);
         }
-        let rate = self.sample_rate_hz();
+        let rate = self
+            .codecs
+            .as_ref()
+            .map_or(ULAW_SAMPLE_RATE_HZ, |codecs| codecs.rate);
         let loss_unit = self
             .codecs
             .as_ref()
@@ -620,6 +630,7 @@ impl IaxPeer {
             remote_call,
             format,
             codecs: None,
+            linear_pcm: None,
             connected_at: Instant::now(),
             setup,
             pending_reliable: VecDeque::new(),
@@ -655,6 +666,18 @@ impl IaxPeer {
         Ok(())
     }
 
+    pub(crate) fn compose_linear(
+        &mut self,
+        catalog: &FormatCatalog,
+        rate: u16,
+    ) -> Result<(), DialError> {
+        let (codecs, media) =
+            crate::linear::Media::open(catalog.codecs(), rate).map_err(DialError::Provider)?;
+        self.codecs = Some(codecs);
+        self.linear_pcm = Some(media);
+        Ok(())
+    }
+
     /// Send an authorized inbound ACCEPT and ANSWER through the normal reliable window.
     pub(crate) fn accept_inbound(&mut self, accept: Vec<u8>) -> Result<(), DialError> {
         let answer = self
@@ -686,10 +709,18 @@ impl IaxPeer {
         self.format
     }
 
+    /// Exact extended signed-linear rate, or zero for ordinary IAX media.
+    pub fn negotiated_linear_rate_hz(&self) -> u32 {
+        self.linear_pcm
+            .as_ref()
+            .map_or(0, crate::linear::Media::rate)
+    }
+
     /// Required decoded linear-PCM samplerate.
     pub const fn sample_rate_hz(&self) -> u32 {
         match &self.codecs {
-            Some(codecs) => codecs.rate,
+            Some(codecs) if codecs.rate >= ULAW_SAMPLE_RATE_HZ => codecs.rate,
+            Some(_) => ULAW_SAMPLE_RATE_HZ,
             None => ULAW_SAMPLE_RATE_HZ,
         }
     }
@@ -724,6 +755,9 @@ impl IaxPeer {
 
     /// Establish codec and timestamp epoch with full voice; use mini frames within that epoch.
     pub fn send_ulaw(&mut self, pcm: &[f32], timestamp_ms: u32) -> Result<(), DialError> {
+        if self.linear_pcm.is_some() {
+            return Err(DialError::InvalidOptions);
+        }
         let mut payload = [0_u8; MAX_PACKET_SIZE - 12];
         let length = G711Ulaw
             .encode(pcm, &mut payload)
@@ -742,6 +776,9 @@ impl IaxPeer {
         payload: &[u8],
         timestamp_ms: u32,
     ) -> Result<MediaSend, DialError> {
+        if self.linear_pcm.is_some() {
+            return Err(DialError::InvalidOptions);
+        }
         self.send_encoded_ulaw(payload, timestamp_ms)
     }
 
@@ -755,12 +792,16 @@ impl IaxPeer {
     ) -> Result<crate::codec::providers::EncodeResult, DialError> {
         self.ensure_provider_live()?;
         self.ensure_egress_preparation()?;
-        self.codecs
+        let encoder = &mut self
+            .codecs
             .as_mut()
             .ok_or(DialError::InvalidOptions)?
-            .encoder
-            .encode(pcm, encoded, flush)
-            .map_err(DialError::Provider)
+            .encoder;
+        match &mut self.linear_pcm {
+            Some(linear) => linear.encode(encoder, pcm, encoded, flush),
+            None => encoder.encode(pcm, encoded, flush),
+        }
+        .map_err(DialError::Provider)
     }
 
     /// Deliberately abandon expired/discontinuous encoder input, never a retry.
@@ -771,7 +812,11 @@ impl IaxPeer {
             .ok_or(DialError::InvalidOptions)?
             .encoder
             .reset()
-            .map_err(DialError::Provider)
+            .map_err(DialError::Provider)?;
+        if let Some(linear) = &mut self.linear_pcm {
+            linear.reset().map_err(DialError::Provider)?;
+        }
+        Ok(())
     }
 
     /// Submit one previously prepared packet without encoding again. A blocked
@@ -793,6 +838,25 @@ impl IaxPeer {
                 .map_err(DialError::Provider)?
                 .frames
         };
+        if let Some(linear) = self.linear_pcm.as_ref().filter(|_| !payload.is_empty()) {
+            if !linear.valid_prepared_frames(span, packet_frames) {
+                return Err(DialError::InvalidOptions);
+            }
+            let sample = linear.sample_start(timestamp_ms);
+            let mut packed = [0; crate::linear::MAX_MEDIA_BYTES];
+            let length = 4 + payload.len();
+            packed[..4].copy_from_slice(&sample.to_be_bytes());
+            packed[4..length].copy_from_slice(payload);
+            let result = self.send_encoded_ulaw(&packed[..length], timestamp_ms)?;
+            if result == MediaSend::Accepted {
+                self.linear_pcm.as_mut().expect("linear media owner").sent(
+                    timestamp_ms,
+                    sample,
+                    span,
+                );
+            }
+            return Ok(result);
+        }
         if span != packet_frames {
             return Err(DialError::InvalidOptions);
         }
@@ -991,6 +1055,42 @@ impl IaxPeer {
     }
 
     fn poll_transport_event(
+        &mut self,
+        pcm: &mut [f32],
+        text: &mut [u8],
+    ) -> Result<IaxPeerEvent, DialError> {
+        if !self
+            .linear_pcm
+            .as_ref()
+            .is_some_and(crate::linear::Media::bridged)
+        {
+            return self.poll_wire_event(pcm, text);
+        }
+        if let Some((event, span)) = self
+            .linear_pcm
+            .as_mut()
+            .expect("low-rate bridge")
+            .pull_receive(pcm)?
+        {
+            self.timed.last_span = span;
+            return Ok(event);
+        }
+        let mut wire = [0.0; 480];
+        let event = self.poll_wire_event(&mut wire, text)?;
+        let media = self.linear_pcm.as_mut().expect("low-rate bridge");
+        match event {
+            IaxPeerEvent::Audio(count) => {
+                media.receive_audio(&wire[..count], self.timed.last_span.clone())
+            }
+            IaxPeerEvent::Gap(count) => media.receive_gap(count),
+            _ => return Ok(event),
+        }
+        let (event, span) = media.pull_receive(pcm)?.expect("bridged wire event");
+        self.timed.last_span = span;
+        Ok(event)
+    }
+
+    fn poll_wire_event(
         &mut self,
         pcm: &mut [f32],
         text: &mut [u8],
@@ -1237,14 +1337,24 @@ impl IaxPeer {
             return Ok(IaxPeerEvent::None);
         }
         self.validate_phone_payload(payload)?;
+        let (position, payload) = if let Some(linear) = &self.linear_pcm {
+            let Some((sample_start, payload)) = linear.split(payload) else {
+                return Ok(IaxPeerEvent::None);
+            };
+            (crate::playout::MediaPosition::Linear(sample_start), payload)
+        } else {
+            (
+                crate::playout::MediaPosition::Iax { timestamp, mini },
+                payload,
+            )
+        };
         if !self.accept_timed_receipt()? {
             return Ok(IaxPeerEvent::None);
         }
         self.timed.last_span = crate::source_time::Span::new(self.incoming_receipt);
         if let Some(playout) = &mut self.playout {
             playout.put_received(
-                timestamp,
-                mini,
+                position,
                 arrived_at,
                 payload,
                 self.codecs.as_ref().map(|codecs| &codecs.decoder),
@@ -1629,15 +1739,21 @@ pub(crate) fn dial_new_transport(
     let capability = catalog
         .as_ref()
         .map_or(IAX_FORMAT_ULAW, |catalog| catalog.advertised_mask());
-    let preferred = catalog.as_ref().map_or(IAX_FORMAT_ULAW, |catalog| {
-        IaxFormat::for_profile(
-            catalog
-                .select(capability)
-                .expect("validated nonempty catalog"),
-        )
-        .0
-    });
-    append_formats(&mut payload, preferred, Some(capability));
+    if capability != 0 {
+        let preferred = catalog.as_ref().map_or(IAX_FORMAT_ULAW, |catalog| {
+            IaxFormat::for_profile(
+                catalog
+                    .select(capability)
+                    .expect("validated nonempty catalog"),
+            )
+            .0
+        });
+        append_formats(&mut payload, preferred, Some(capability));
+    }
+    if let Some(catalog) = &catalog {
+        catalog.append_codec_preferences(&mut payload);
+        catalog.append_linear_offer(&mut payload);
+    }
     let elements = parse_information_elements(&payload)
         .map_err(|error| DialError::Protocol(CallSetupError::InformationElements(error)))?;
     let mut setup =
@@ -1710,18 +1826,24 @@ pub(crate) fn dial_new_transport(
             } => {
                 promote(remote_call)?;
                 send_setup(&endpoint, &acknowledgement)?;
-                let codecs = catalog
-                    .as_ref()
-                    .map(|catalog| {
-                        crate::codec::stream::Stream::open(
+                let (codecs, linear_pcm) = match (catalog.as_ref(), setup.linear_rate()) {
+                    (Some(catalog), Some(rate)) => {
+                        let (codecs, media) = crate::linear::Media::open(catalog.codecs(), rate)
+                            .map_err(DialError::Provider)?;
+                        (Some(codecs), Some(media))
+                    }
+                    (Some(catalog), None) => {
+                        let codecs = crate::codec::stream::Stream::open(
                             catalog.codecs(),
                             IaxFormat(format)
                                 .profile()
                                 .expect("selected verified format"),
                         )
-                    })
-                    .transpose()
-                    .map_err(DialError::Provider)?;
+                        .map_err(DialError::Provider)?;
+                        (Some(codecs), None)
+                    }
+                    (None, _) => (None, None),
+                };
                 let mut peer = IaxPeer {
                     endpoint,
                     remote: options.remote,
@@ -1729,6 +1851,7 @@ pub(crate) fn dial_new_transport(
                     remote_call,
                     format,
                     codecs,
+                    linear_pcm,
                     connected_at: Instant::now(),
                     setup,
                     pending_reliable: VecDeque::new(),

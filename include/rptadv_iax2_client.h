@@ -203,6 +203,12 @@ struct rptadv_iax2_timed_send_v1 {
     uint32_t reserved; /**< Zero. */
 };
 
+/** One exact extended signed-linear choice. */
+struct rptadv_iax2_linear_rate_v1 {
+    uint32_t rate_hz; /**< Exact wire samples per second. */
+    uint32_t before_standard; /**< Number of standard choices preceding this rate. */
+};
+
 /** One explicitly selected bidirectional neutral profile. */
 struct rptadv_iax2_codec_selection_v2 {
     uint32_t struct_size; /**< Complete readable record size. */
@@ -341,6 +347,24 @@ struct rptadv_iax2_client_descriptor_v2 {
      * egress state changes. This query alone does not grant timed-send custody.
      */
     uint64_t (*negotiated_format)(const void *peer);
+    /**
+     * Optional offset168/full176. Select a nonempty ordered subset of distinct
+     * neutral codec profile IDs from a live catalog without reloading its
+     * providers. Success returns a separate handle released by close_catalog.
+     * Failure clears a nonnull output. Calls with the returned handle advertise
+     * its exact order through CODEC PREFS; open_catalog keeps legacy behavior.
+     */
+    int32_t (*select_catalog)(const void *source, const uint32_t *profile_ids,
+                             size_t count, void **catalog);
+    /** Optional offset176/full184. Supply ordered ordinary IDs and exact extended
+     * PCM rates. Zero ordinary IDs permits extended-only negotiation. Requires
+     * a verified signed-linear provider in the source catalog. */
+    int32_t (*select_catalog_with_linear_rates)(
+        const void *source, const uint32_t *profile_ids, size_t count,
+        const struct rptadv_iax2_linear_rate_v1 *rates, size_t rate_count, void **catalog);
+    /** Optional offset184/full192. The confirmed extended wire rate, or zero for
+     * a standard format or NULL handle. */
+    uint32_t (*negotiated_linear_rate_hz)(const void *peer);
 };
 
 /**
@@ -512,6 +536,27 @@ struct rptadv_iax2_configuration_entry_v1 {
     size_t account_count; /**< At most64; empty accounts and nodes disable admission. */
 };
 
+/** Ordered numeric policy keyed by both called and calling identities.
+ * A row with two empty spans provides the listener's numeric default.
+ */
+struct rptadv_iax2_numeric_catalog_v1 {
+    struct rptadv_iax2_bytes_v1 local_node;
+    struct rptadv_iax2_bytes_v1 remote_node;
+    const void *catalog; /**< Live catalog borrowed through preparation. */
+};
+
+/** Exact ABI2 stride. All arrays are copied and catalogs retained during prepare. */
+struct rptadv_iax2_configuration_entry_v2 {
+    uint32_t struct_size;
+    uint32_t abi_version; /**< Exactly2. */
+    void *listener;
+    struct rptadv_iax2_bytes_v1 local_nodes;
+    const struct rptadv_iax2_provider_account_v1 *accounts;
+    size_t account_count;
+    const struct rptadv_iax2_numeric_catalog_v1 *numeric_catalogs;
+    size_t numeric_catalog_count; /**< Zero clears the overrides and default. */
+};
+
 /** Synchronous control operations; no callback is retained. Optional operations
  * share this listener's socket/router and source port. No control mutex is held
  * across foreign callbacks or network/route waits, so policy may reconfigure
@@ -583,6 +628,14 @@ struct rptadv_iax2_server_descriptor_v2 {
      * No configuration token may survive listener destruction or DSO unloading.
      */
     void (*destroy_configuration_batch)(void *token);
+    /** Optional offset112/full120. Prepare a complete replacement including
+     * numeric catalog policies. Commit/destroy use the existing batch token.
+     * Exact called/calling keys override the numeric default. Unmatched calls
+     * use the listener's original catalog if no default was supplied.
+     * Provider accounts continue to use the original listener catalog.
+     */
+    int32_t (*prepare_configuration_batch_with_catalogs)(
+        const struct rptadv_iax2_configuration_entry_v2 *entries, size_t count, void **token);
 };
 
 /** Borrow the immutable listener table while this shared library remains loaded. */

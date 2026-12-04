@@ -709,14 +709,20 @@ fn peer_scaling_100_and_1000_keeps_fixed_workers_and_isolates_stalled_flood() {
     for peer_count in [100, 1000] {
         let workers = Arc::new(AtomicUsize::new(0));
         let started_workers = workers.clone();
+        let (worker_started, starts) = mpsc::channel();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .on_thread_start(move || {
                 started_workers.fetch_add(1, Ordering::Relaxed);
+                worker_started.send(()).unwrap();
             })
             .enable_all()
             .build()
             .unwrap();
+        // Runtime construction does not wait for every worker's startup hook.
+        for _ in 0..4 {
+            starts.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
         let started = std::time::Instant::now();
         let rss_before = resident_kib();
         let (progress, progressed) = mpsc::channel();

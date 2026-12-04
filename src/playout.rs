@@ -11,11 +11,17 @@ use crate::{
 };
 use std::{collections::VecDeque, time::Instant};
 
+pub(crate) enum MediaPosition {
+    Iax { timestamp: u32, mini: bool },
+    Linear(u32),
+}
+
 /// One connection's exclusive packet-release state; no PCM queue or PLC lives here.
 pub(crate) struct Playout {
     jitter: Jitter,
     origin: Instant,
     highest_ms: Option<u64>,
+    highest_sample: Option<u64>,
     source_origin: Option<u64>,
     encoded: [u8; MAX_PAYLOAD],
     pending: Option<Decision>,
@@ -86,6 +92,7 @@ impl Playout {
             jitter,
             origin,
             highest_ms: None,
+            highest_sample: None,
             source_origin: None,
             encoded: [0; MAX_PAYLOAD],
             pending: None,
@@ -127,12 +134,17 @@ impl Playout {
         payload: &[u8],
         decoder: Option<&Decoder>,
     ) -> Result<(), DialError> {
-        self.put_received(timestamp, mini, arrived_at, payload, decoder, None)
+        self.put_received(
+            MediaPosition::Iax { timestamp, mini },
+            arrived_at,
+            payload,
+            decoder,
+            None,
+        )
     }
     pub(crate) fn put_received(
         &mut self,
-        timestamp: u32,
-        mini: bool,
+        position: MediaPosition,
         arrived_at: Instant,
         payload: &[u8],
         decoder: Option<&Decoder>,
@@ -151,18 +163,10 @@ impl Playout {
         // qualification remains the controller's responsibility.
         self.active = true;
         self.expire_quiet(arrived_at)?;
-        let mut timestamp = self.unwrap_ms(timestamp, mini) * u64::from(self.rate) / 1000;
-        let quantum = self.jitter.release_span();
-        if quantum * 1000 % self.rate != 0 {
-            // IAX milliseconds cannot represent LPC10's 22.5 ms coding grid.
-            // Recover whole-unit positions instead of trimming four valid
-            // samples from alternating, otherwise contiguous packets.
-            let origin = *self.source_origin.get_or_insert(timestamp);
-            let offset = i128::from(timestamp) - i128::from(origin);
-            let unit = i128::from(quantum);
-            timestamp = (i128::from(origin) + (offset + unit / 2).div_euclid(unit) * unit)
-                .clamp(0, i128::from(u64::MAX)) as u64;
-        }
+        let timestamp = match position {
+            MediaPosition::Iax { timestamp, mini } => self.standard_position(timestamp, mini),
+            MediaPosition::Linear(sample) => self.unwrap_sample(sample),
+        };
         let arrival_ns = self.ns(arrived_at);
         let admission = self
             .jitter
@@ -328,6 +332,30 @@ impl Playout {
         candidate
     }
 
+    fn standard_position(&mut self, timestamp: u32, mini: bool) -> u64 {
+        let timestamp = self.unwrap_ms(timestamp, mini) * u64::from(self.rate) / 1000;
+        let quantum = self.jitter.release_span();
+        if quantum * 1000 % self.rate == 0 {
+            return timestamp;
+        }
+        // IAX milliseconds cannot represent LPC10's 22.5 ms coding grid.
+        let origin = *self.source_origin.get_or_insert(timestamp);
+        let offset = i128::from(timestamp) - i128::from(origin);
+        let unit = i128::from(quantum);
+        (i128::from(origin) + (offset + unit / 2).div_euclid(unit) * unit)
+            .clamp(0, i128::from(u64::MAX)) as u64
+    }
+
+    fn unwrap_sample(&mut self, sample: u32) -> u64 {
+        let prior = self
+            .highest_sample
+            .unwrap_or((1u64 << 32) + u64::from(sample));
+        let delta = i64::from(sample.wrapping_sub(prior as u32) as i32);
+        let unwrapped = prior.saturating_add_signed(delta);
+        self.highest_sample = Some(prior.max(unwrapped));
+        unwrapped
+    }
+
     fn decode_pending(
         &mut self,
         now: Instant,
@@ -453,12 +481,16 @@ impl Playout {
             .map(|receipt| receipt.instant)
             .min()
     }
-    pub(crate) fn retained_expired(&self, now: Instant) -> bool {
-        self.anchors.iter().any(|(_, span)| span.expired(now)) || self.pending_span.expired(now)
+    pub(crate) fn retained_expired(&self, now: Instant, maximum_age: std::time::Duration) -> bool {
+        self.anchors
+            .iter()
+            .any(|(_, span)| span.expired_after(now, maximum_age))
+            || self.pending_span.expired_after(now, maximum_age)
     }
     pub(crate) fn retire_media(&mut self) -> Result<(), DialError> {
         self.clear()?;
         self.highest_ms = None;
+        self.highest_sample = None;
         self.next_key = None;
         Ok(())
     }

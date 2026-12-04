@@ -24,8 +24,12 @@ pub(crate) struct Receipt {
 }
 impl Receipt {
     pub(crate) fn expired(self, now: Instant) -> bool {
+        self.expired_after(now, MAXIMUM_AGE)
+    }
+
+    pub(crate) fn expired_after(self, now: Instant, maximum_age: Duration) -> bool {
         now.checked_duration_since(self.instant)
-            .is_none_or(|age| age > MAXIMUM_AGE)
+            .is_none_or(|age| age > maximum_age)
     }
 }
 
@@ -44,14 +48,24 @@ impl Span {
             mapped: receipt.map(|_| Arc::new(OnceLock::new())),
         }
     }
+    #[cfg(test)]
     pub(crate) fn birth(&self, host_epoch: u64, reference: u64, exposed: Instant) -> Option<u64> {
+        self.birth_with_age(host_epoch, reference, exposed, MAXIMUM_AGE)
+    }
+    pub(crate) fn birth_with_age(
+        &self,
+        host_epoch: u64,
+        reference: u64,
+        exposed: Instant,
+        maximum_age: Duration,
+    ) -> Option<u64> {
         if host_epoch == 0 {
             return None;
         }
         let (epoch, birth) = *self.mapped.as_ref()?.get_or_init(|| {
             let birth = self.receipt.and_then(|receipt| {
                 let age = exposed.checked_duration_since(receipt.instant)?;
-                if age > MAXIMUM_AGE {
+                if age > maximum_age {
                     return None;
                 }
                 let age = u64::try_from(age.checked_add(UNCERTAINTY)?.as_nanos()).ok()?;
@@ -63,6 +77,10 @@ impl Span {
     }
     pub(crate) fn expired(&self, now: Instant) -> bool {
         self.receipt.is_some_and(|receipt| receipt.expired(now))
+    }
+    pub(crate) fn expired_after(&self, now: Instant, maximum_age: Duration) -> bool {
+        self.receipt
+            .is_some_and(|receipt| receipt.expired_after(now, maximum_age))
     }
 }
 

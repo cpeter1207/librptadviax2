@@ -12,6 +12,7 @@ use crate::formats::{FormatCatalog, FormatOffer, IaxFormat, append_formats};
 use crate::information_elements::{
     InformationElement, InformationElementError, parse_information_elements,
 };
+use crate::linear::{self, Exchange};
 use crate::protocol::{
     FrameEncodeError, FullFrameHeader, IaxCommand, decode_iax_command, decode_subclass,
     parse_full_frame_packet, serialize_full_frame,
@@ -148,8 +149,8 @@ pub fn accept_inbound_ulaw_new(
     local_node: &str,
     local_call: u16,
 ) -> Result<InboundCallAccepted, InboundNewError> {
-    accept_inbound_selected(packet, local_node, local_call, |offer| {
-        (offer & IAX_FORMAT_ULAW != 0).then_some(IAX_FORMAT_ULAW)
+    accept_inbound_selected(packet, local_node, local_call, |_, offer| {
+        (offer & IAX_FORMAT_ULAW != 0).then_some((IAX_FORMAT_ULAW, None))
     })
 }
 
@@ -161,11 +162,9 @@ pub fn accept_inbound_new(
     local_call: u16,
     catalog: &FormatCatalog,
 ) -> Result<InboundCallAccepted, InboundNewError> {
-    accept_inbound_selected(packet, local_node, local_call, |offer| {
-        catalog
-            .select(offer)
-            .ok()
-            .map(|id| IaxFormat::for_profile(id).0)
+    accept_inbound_selected(packet, local_node, local_call, |elements, offer| {
+        let rates = linear::parse_offer(elements).unwrap_or_default();
+        catalog.select_inbound(offer, &rates)
     })
 }
 
@@ -173,7 +172,7 @@ fn accept_inbound_selected(
     packet: &[u8],
     local_node: &str,
     local_call: u16,
-    select: impl FnOnce(u64) -> Option<u64>,
+    select: impl FnOnce(&[InformationElement<'_>], u64) -> Option<(u64, Option<u16>)>,
 ) -> Result<InboundCallAccepted, InboundNewError> {
     let request = parse_full_frame_packet(packet).map_err(|_| InboundNewError::InvalidFrame)?;
     if local_call == 0
@@ -201,10 +200,13 @@ fn accept_inbound_selected(
         return Err(InboundNewError::InvalidIdentity);
     }
     let capability = FormatOffer::parse(&elements).supported();
-    let format = select(capability).ok_or(InboundNewError::UnsupportedFormat)?;
+    let (format, rate) = select(&elements, capability).ok_or(InboundNewError::UnsupportedFormat)?;
 
     let mut response_payload = Vec::with_capacity(17);
     append_formats(&mut response_payload, format, None);
+    if let Some(rate) = rate {
+        linear::append(&mut response_payload, Exchange::Accept, rate);
+    }
     let response = serialize_full_frame(
         &FullFrameHeader {
             source_call_number: local_call,
@@ -523,6 +525,8 @@ pub struct OutboundCallSetup {
     local_call: u16,
     remote_call: Option<u16>,
     offered_formats: u64,
+    offered_linear_rates: Vec<u16>,
+    linear_rate: Option<u16>,
     next_outgoing: u8,
     next_incoming: u8,
     received_media: u64,
@@ -546,6 +550,8 @@ impl OutboundCallSetup {
             local_call,
             remote_call: Some(remote_call),
             offered_formats: IAX_FORMAT_ULAW,
+            offered_linear_rates: Vec::new(),
+            linear_rate: None,
             next_outgoing: 1,
             next_incoming: 1,
             received_media: 0,
@@ -574,7 +580,9 @@ impl OutboundCallSetup {
         timestamp_ms: u32,
         elements: &[InformationElement<'_>],
     ) -> Result<Self, CallSetupError> {
-        let offered_formats = offered_formats(elements)?;
+        let offered_linear_rates =
+            linear::parse_offer(elements).map_err(|_| CallSetupError::InitialFormat)?;
+        let offered_formats = offered_formats(elements, !offered_linear_rates.is_empty())?;
         let initial_new = build_initial_new(local_call, timestamp_ms, elements)
             .map_err(CallSetupError::InitialNew)?;
 
@@ -582,6 +590,8 @@ impl OutboundCallSetup {
             local_call,
             remote_call: None,
             offered_formats,
+            offered_linear_rates,
+            linear_rate: None,
             next_outgoing: 1,
             next_incoming: 0,
             received_media: 0,
@@ -595,6 +605,10 @@ impl OutboundCallSetup {
     /// Return the initial NEW packet, to be sent unchanged by the network adapter.
     pub fn initial_packet(&self) -> &[u8] {
         &self.initial_new
+    }
+
+    pub(crate) fn linear_rate(&self) -> Option<u16> {
+        self.linear_rate
     }
 
     /// Mark one pending setup frame for retransmission and refresh its ACK sequence.
@@ -1252,8 +1266,20 @@ impl OutboundCallSetup {
         header: &FullFrameHeader,
         payload: &[u8],
     ) -> Result<OutboundSetupResponse, CallSetupError> {
-        let format = accepted_format(payload)?;
-        if !format.is_power_of_two() || format & self.offered_formats == 0 {
+        let elements =
+            parse_information_elements(payload).map_err(CallSetupError::InformationElements)?;
+        let format = FormatOffer::parse(&elements).format;
+        if format == 0 {
+            return Err(CallSetupError::InvalidAcceptedFormat);
+        }
+        let rate = linear::parse(&elements, Exchange::Accept)
+            .map_err(|_| CallSetupError::UnacceptedFormat { format })?;
+        let accepted = if let Some(rate) = rate {
+            format == linear::FORMAT && self.offered_linear_rates.contains(&rate)
+        } else {
+            format.is_power_of_two() && format & self.offered_formats != 0
+        };
+        if !accepted {
             return Err(CallSetupError::UnacceptedFormat { format });
         }
 
@@ -1266,6 +1292,7 @@ impl OutboundCallSetup {
             acknowledgement.clone(),
         );
         self.remote_call = Some(header.source_call_number);
+        self.linear_rate = rate;
         self.consume_incoming(next_incoming);
         self.state = State::Linked;
         Ok(OutboundSetupResponse::Accepted {
@@ -1339,8 +1366,14 @@ impl OutboundCallSetup {
     }
 }
 
-fn offered_formats(elements: &[InformationElement<'_>]) -> Result<u64, CallSetupError> {
+fn offered_formats(
+    elements: &[InformationElement<'_>],
+    linear_offer: bool,
+) -> Result<u64, CallSetupError> {
     let offer = FormatOffer::parse(elements);
+    if linear_offer && offer == FormatOffer::default() {
+        return Ok(0);
+    }
     if !offer.format.is_power_of_two() {
         return Err(CallSetupError::InitialFormat);
     }
@@ -1353,16 +1386,6 @@ fn offered_formats(elements: &[InformationElement<'_>]) -> Result<u64, CallSetup
         return Err(CallSetupError::InitialCapability);
     }
     Ok(offer.supported())
-}
-
-fn accepted_format(payload: &[u8]) -> Result<u64, CallSetupError> {
-    let elements =
-        parse_information_elements(payload).map_err(CallSetupError::InformationElements)?;
-    let format = FormatOffer::parse(&elements).format;
-    if format == 0 {
-        return Err(CallSetupError::InvalidAcceptedFormat);
-    }
-    Ok(format)
 }
 
 #[cfg(test)]

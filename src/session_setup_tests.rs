@@ -14,6 +14,74 @@ const OFFERED_FORMAT: u64 = IAX_FORMAT_ULAW;
 const OFFERED_FORMAT_BYTES: [u8; 4] = (OFFERED_FORMAT as u32).to_be_bytes();
 
 #[test]
+fn linear_extension_accepts_only_a_confirmed_exact_rate_without_standard_fallback() {
+    let rate = 48000u16.to_be_bytes();
+    let mut setup = OutboundCallSetup::new(
+        LOCAL_CALL,
+        0,
+        &[
+            InformationElement {
+                kind: 41,
+                data: &rate,
+            },
+            InformationElement {
+                kind: 52,
+                data: b"RPTADV_SLIN_V1=offer",
+            },
+        ],
+    )
+    .unwrap();
+    let anchor = 1u64 << 15;
+    let mut legacy = Vec::new();
+    crate::formats::append_formats(&mut legacy, anchor, None);
+    assert_eq!(
+        setup.receive(&incoming(IaxCommand::Accept, 0, 1, &legacy), 10, "unused"),
+        Err(CallSetupError::UnacceptedFormat { format: anchor })
+    );
+    let mut wrong_rate = legacy.clone();
+    crate::linear::append(&mut wrong_rate, crate::linear::Exchange::Accept, 44100);
+    assert_eq!(
+        setup.receive(
+            &incoming(IaxCommand::Accept, 0, 1, &wrong_rate),
+            10,
+            "unused"
+        ),
+        Err(CallSetupError::UnacceptedFormat { format: anchor })
+    );
+    let mut wrong_codec = Vec::new();
+    crate::formats::append_formats(&mut wrong_codec, OFFERED_FORMAT, None);
+    crate::linear::append(&mut wrong_codec, crate::linear::Exchange::Accept, 48000);
+    assert_eq!(
+        setup.receive(
+            &incoming(IaxCommand::Accept, 0, 1, &wrong_codec),
+            10,
+            "unused"
+        ),
+        Err(CallSetupError::UnacceptedFormat {
+            format: OFFERED_FORMAT
+        })
+    );
+    let mut extended = legacy;
+    extended.extend_from_slice(
+        &serialize_information_elements(&[
+            InformationElement {
+                kind: 41,
+                data: &rate,
+            },
+            InformationElement {
+                kind: 52,
+                data: b"RPTADV_SLIN_V1=accept",
+            },
+        ])
+        .unwrap(),
+    );
+    let accepted = setup
+        .receive(&incoming(IaxCommand::Accept, 0, 1, &extended), 10, "unused")
+        .unwrap();
+    assert!(matches!(accepted, CallSetupResponse::Accepted { format, .. } if format == anchor));
+}
+
+#[test]
 fn formats_setup_accepts_offered_extended_opus() {
     let opus = 1u64 << 34;
     let mut new_payload = Vec::new();
