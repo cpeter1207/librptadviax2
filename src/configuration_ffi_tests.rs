@@ -117,6 +117,7 @@ fn numeric_catalog_transaction_commits_pair_override_without_retiring_admission(
         assert_eq!(unsafe { configure(&invalid, 1, &mut token) }, -1);
         assert!(token.is_null());
     }
+    let oversized = "5".repeat(256);
     for invalid_rows in [
         [exact, exact],
         [
@@ -156,10 +157,14 @@ fn numeric_catalog_transaction_commits_pair_override_without_retiring_admission(
         ],
         [
             rptadv_iax2_numeric_catalog_v1 {
-                local_node: rptadv_iax2_bytes_v1 {
-                    length: 256,
-                    ..local
-                },
+                local_node: rptadv_iax2_bytes_v1::view(&oversized),
+                ..exact
+            },
+            rows[1],
+        ],
+        [
+            rptadv_iax2_numeric_catalog_v1 {
+                remote_node: rptadv_iax2_bytes_v1::view(&oversized),
                 ..exact
             },
             rows[1],

@@ -812,6 +812,21 @@ fn linear_peer_sends_exact_sample_cursor_and_rejects_legacy_audio() {
     let frame = crate::protocol::parse_full_frame_packet(&packet[..count]).unwrap();
     assert_eq!(&frame.payload[..4], &400_u32.to_be_bytes());
     assert_eq!(&frame.payload[4..], payload);
+
+    let fault = SendFault::set(remote.local_addr().unwrap(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(
+        peer.send_prepared_audio(payload, 80, 110).unwrap(),
+        MediaSend::WouldBlock
+    );
+    drop(fault);
+    assert_eq!(
+        peer.send_prepared_audio(payload, 80, 111).unwrap(),
+        MediaSend::Accepted
+    );
+    let count = remote.recv(&mut packet).unwrap();
+    assert_eq!(count, 8 + payload.len());
+    assert_eq!(&packet[4..8], &440_u32.to_be_bytes());
+    assert_eq!(&packet[8..count], payload);
 }
 
 #[test]

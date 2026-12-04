@@ -96,7 +96,15 @@ fn check_linear_extension_loopback() {
     ])
     .unwrap();
     let base = FormatCatalog::new(Arc::new(codecs), &[ProfileId::Pcm16, ProfileId::Opus]).unwrap();
-    for rate in [48000, 12345, 7999, 187, 1, 0] {
+    for (rate, offer_opus) in [
+        (48000, true),
+        (12345, true),
+        (7999, true),
+        (187, true),
+        (1, true),
+        (0, true),
+        (48000, false),
+    ] {
         let configured = (rate != 0)
             .then_some(LinearRate {
                 rate_hz: rate,
@@ -115,9 +123,14 @@ fn check_linear_extension_loopback() {
         )
         .unwrap();
         let remote = listener.local_addr().unwrap();
+        let standard = if offer_opus {
+            &[ProfileId::Opus][..]
+        } else {
+            &[]
+        };
         let caller_catalog = Arc::new(
             base.select_with_linear_rates(
-                &[ProfileId::Opus],
+                standard,
                 vec![
                     LinearRate {
                         rate_hz: 48000,
