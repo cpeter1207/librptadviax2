@@ -44,9 +44,10 @@ fn formats_egress_codec_packet_timing_uses_retained_opus_provider() {
         let mut bytes = [0; 1500];
         let (length, client) = server.recv_from(&mut bytes).unwrap();
         let new = parse_full_frame_packet(&bytes[..length]).unwrap();
-        let offer = FormatOffer::parse(
-            &crate::information_elements::parse_information_elements(new.payload).unwrap(),
-        );
+        let elements =
+            crate::information_elements::parse_information_elements(new.payload).unwrap();
+        let offer = FormatOffer::parse(&elements);
+        assert!(!elements.iter().any(|element| element.kind == 45));
         assert_eq!((offer.format, offer.capability), (1u64 << 34, 1u64 << 34));
         let mut accept = vec![0];
         accept.extend_from_slice(&(1u64 << 34).to_be_bytes());
@@ -130,6 +131,95 @@ fn formats_egress_codec_packet_timing_uses_retained_opus_provider() {
     let empty = peer.prepare_audio(&[], &mut encoded, true).unwrap();
     assert_eq!((empty.encoded_bytes, empty.packet_frames), (0, 0));
     responder.join().unwrap();
+}
+
+#[test]
+fn ordered_catalog_advertises_exact_subset_and_accepts_offered_fallback() {
+    use crate::{
+        codec::providers::{CodecCatalog, ProfileId, ProviderSelection},
+        formats::{FormatCatalog, FormatOffer, IaxFormat},
+        information_elements::parse_information_elements,
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    let directory = PathBuf::from(std::env::var_os("RPTADV_CODEC_DIR").unwrap_or_default());
+    let codecs = CodecCatalog::load(&[
+        ProviderSelection {
+            path: directory.join("librptadv_codec_g711.so.1"),
+            profiles: vec![ProfileId::G711Mu, ProfileId::G711A],
+        },
+        ProviderSelection {
+            path: directory.join("librptadv_codec_opus.so.1"),
+            profiles: vec![ProfileId::Opus],
+        },
+        ProviderSelection {
+            path: directory.join("librptadv_codec_pcm.so.1"),
+            profiles: vec![ProfileId::Pcm16],
+        },
+    ])
+    .unwrap();
+    let base = FormatCatalog::new(
+        Arc::new(codecs),
+        &[
+            ProfileId::G711Mu,
+            ProfileId::G711A,
+            ProfileId::Opus,
+            ProfileId::Pcm16,
+        ],
+    )
+    .unwrap();
+    let selected = base
+        .select_order(&[ProfileId::Pcm16, ProfileId::Opus, ProfileId::G711A])
+        .unwrap();
+    assert!(selected.select_order(&[ProfileId::G711Mu]).is_err());
+    let pcm16 = IaxFormat::for_profile(ProfileId::Pcm16).0;
+    let opus = IaxFormat::for_profile(ProfileId::Opus).0;
+    let alaw = IaxFormat::for_profile(ProfileId::G711A).0;
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let remote = socket.local_addr().unwrap();
+    let responder = thread::spawn(move || {
+        let mut bytes = [0; 1500];
+        let (length, client) = socket.recv_from(&mut bytes).unwrap();
+        let new = parse_full_frame_packet(&bytes[..length]).unwrap();
+        let elements = parse_information_elements(new.payload).unwrap();
+        let formats = FormatOffer::parse(&elements);
+        assert_eq!(
+            (formats.format, formats.capability),
+            (pcm16, pcm16 | opus | alaw)
+        );
+        let preference = elements.iter().find(|element| element.kind == 45).unwrap();
+        assert_eq!(preference.data, b"PfE");
+        let mut accepted = [0; 9];
+        accepted[1..].copy_from_slice(&opus.to_be_bytes());
+        send_ie(
+            &socket,
+            client,
+            (REMOTE_CALL, LOCAL_CALL, 0, 1, IaxCommand::Accept),
+            &[InformationElement {
+                kind: 56,
+                data: &accepted,
+            }],
+        );
+        socket.recv_from(&mut bytes).unwrap();
+        send_answer(&socket, client, 1, 1);
+    });
+    let peer = crate::client::dial(
+        DialOptions {
+            remote,
+            local_call: LOCAL_CALL,
+            local_node: "524950",
+            remote_node: "506316",
+            secret: "",
+            timeout: Duration::from_secs(2),
+        },
+        Arc::new(selected),
+    )
+    .unwrap();
+    responder.join().unwrap();
+    assert_eq!((peer.format(), peer.sample_rate_hz()), (opus, 48000));
 }
 
 fn interop_peer(ack_first: bool) -> (crate::client::IaxPeer, UdpSocket) {

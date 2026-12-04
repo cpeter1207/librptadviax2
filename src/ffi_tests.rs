@@ -35,12 +35,49 @@ fn server_account_operations_extend_the_released_table_prefix() {
         48
     );
     assert_eq!(descriptor.abi_version, 2);
-    assert_eq!(DESCRIPTOR.struct_size as usize, 168);
+    assert_eq!(DESCRIPTOR.struct_size as usize, 176);
     assert_eq!(size_of::<rptadv_iax2_server_options_v2>(), 64);
     assert!(descriptor.configure_accounts.is_some());
     assert!(descriptor.register_account.is_some());
     assert!(descriptor.poll_accounts.is_some());
     assert!(descriptor.dial_provider_account.is_some());
+}
+
+#[test]
+fn ordered_catalog_validates_inputs_and_retains_codec_owners() {
+    let select = DESCRIPTOR.select_catalog.unwrap();
+    let source = Box::into_raw(Box::new(Arc::clone(test_peer_catalog()))).cast::<c_void>();
+    let valid = [ProfileId::G711Mu as u32];
+    let unknown = [u32::MAX];
+    let absent = [ProfileId::G711A as u32];
+    let duplicate = [valid[0], valid[0]];
+    let too_many = [valid[0]; crate::formats::FORMATS.len() + 1];
+    for (source, data, count) in [
+        (ptr::null(), valid.as_ptr(), valid.len()),
+        (source.cast_const(), ptr::null(), valid.len()),
+        (source.cast_const(), valid.as_ptr(), 0),
+        (source.cast_const(), unknown.as_ptr(), unknown.len()),
+        (source.cast_const(), absent.as_ptr(), absent.len()),
+        (source.cast_const(), duplicate.as_ptr(), duplicate.len()),
+        (source.cast_const(), too_many.as_ptr(), too_many.len()),
+    ] {
+        let mut output = ptr::dangling_mut::<c_void>();
+        assert_eq!(unsafe { select(source, data, count, &mut output) }, -1);
+        assert!(output.is_null());
+    }
+    assert_eq!(
+        unsafe { select(source, valid.as_ptr(), 1, ptr::null_mut()) },
+        -1
+    );
+    let mut output = ptr::null_mut();
+    assert_eq!(unsafe { select(source, valid.as_ptr(), 1, &mut output) }, 0);
+    unsafe { close_catalog(source) };
+    let catalog = unsafe { clone_catalog(output) }.unwrap();
+    assert_eq!(catalog.advertised_mask(), crate::codec::IAX_FORMAT_ULAW);
+    let mut preferences = Vec::new();
+    catalog.append_codec_preferences(&mut preferences);
+    assert_eq!(preferences, [45, 1, b'D']);
+    unsafe { close_catalog(output) };
 }
 
 #[test]

@@ -1638,6 +1638,9 @@ pub(crate) fn dial_new_transport(
         .0
     });
     append_formats(&mut payload, preferred, Some(capability));
+    if let Some(catalog) = &catalog {
+        catalog.append_codec_preferences(&mut payload);
+    }
     let elements = parse_information_elements(&payload)
         .map_err(|error| DialError::Protocol(CallSetupError::InformationElements(error)))?;
     let mut setup =

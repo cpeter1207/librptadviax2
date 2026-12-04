@@ -53,6 +53,8 @@ _Static_assert(offsetof(struct rptadv_iax2_client_descriptor_v2, retire_egress) 
 _Static_assert(sizeof(struct rptadv_iax2_timed_send_v1) == 24, "timed send record layout");
 _Static_assert(offsetof(struct rptadv_iax2_client_descriptor_v2, negotiated_format) == 160,
     "negotiated format query must preserve the released160 prefix");
+_Static_assert(offsetof(struct rptadv_iax2_client_descriptor_v2, select_catalog) == 168,
+    "ordered catalog selection must preserve the released 168-byte prefix");
 
 _Static_assert(offsetof(struct rptadv_iax2_server_descriptor_v2, prepare_configuration_batch) == 88,
     "prepared configuration must preserve released88 prefix");

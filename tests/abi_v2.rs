@@ -53,6 +53,30 @@ fn descriptor_v2_exposes_dial_and_media_operations() {
 }
 
 #[test]
+fn ordered_catalog_extends_the_released_client_descriptor() {
+    let descriptor = unsafe { &*rptadv_iax2_client_descriptor_v2() };
+    assert_eq!(
+        std::mem::offset_of!(
+            rptadviax2::ffi::rptadv_iax2_client_descriptor_v2,
+            negotiated_format
+        ),
+        160
+    );
+    assert!(
+        descriptor.struct_size as usize >= 176,
+        "ordered catalog capability must follow the 168-byte released prefix"
+    );
+    assert_eq!(
+        std::mem::offset_of!(
+            rptadviax2::ffi::rptadv_iax2_client_descriptor_v2,
+            select_catalog
+        ),
+        168
+    );
+    assert!(descriptor.select_catalog.is_some());
+}
+
+#[test]
 fn server_descriptor_v2_exposes_listener_operations() {
     let descriptor = rptadv_iax2_server_descriptor_v2();
     assert!(!descriptor.is_null());

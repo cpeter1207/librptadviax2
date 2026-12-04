@@ -300,6 +300,10 @@ pub struct rptadv_iax2_client_descriptor_v2 {
     /// Optional offset160/full168: immutable negotiated IAX format bit; NULL returns zero.
     /// Does not change polling, encoder, protocol, or egress ownership.
     pub negotiated_format: Option<unsafe extern "C" fn(*const c_void) -> u64>,
+    /// Optional offset168/full176: select an ordered catalog with its own owner.
+    /// Profiles are neutral codec IDs from the base catalog's loaded providers.
+    pub select_catalog:
+        Option<unsafe extern "C" fn(*const c_void, *const u32, usize, *mut *mut c_void) -> i32>,
 }
 
 /// Caller-owned options for a single UDP endpoint serving configured local nodes.
@@ -433,6 +437,7 @@ const DESCRIPTOR: rptadv_iax2_client_descriptor_v2 = rptadv_iax2_client_descript
     send_prepared_audio_timed: Some(send_prepared_audio_timed),
     retire_egress: Some(retire_egress),
     negotiated_format: Some(negotiated_format),
+    select_catalog: Some(select_catalog),
 };
 
 const SERVER_DESCRIPTOR: rptadv_iax2_server_descriptor_v2 = rptadv_iax2_server_descriptor_v2 {
@@ -523,6 +528,41 @@ unsafe extern "C" fn close_catalog(handle: *mut c_void) {
     if !handle.is_null() {
         unsafe { drop(Box::from_raw(handle.cast::<Arc<FormatCatalog>>())) };
     }
+}
+
+unsafe extern "C" fn select_catalog(
+    source: *const c_void,
+    profiles: *const u32,
+    count: usize,
+    output: *mut *mut c_void,
+) -> i32 {
+    boundary(-1, || {
+        let Some(output) = (unsafe { output.as_mut() }) else {
+            return -1;
+        };
+        *output = ptr::null_mut();
+        if count > crate::formats::FORMATS.len() {
+            return -1;
+        }
+        let Some(source) = (unsafe { source.cast::<Arc<FormatCatalog>>().as_ref() }) else {
+            return -1;
+        };
+        let Some(profiles) = (unsafe { input_slice(profiles, count) }) else {
+            return -1;
+        };
+        let Some(order) = profiles
+            .iter()
+            .map(|&id| ProfileId::from_raw(id))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return -1;
+        };
+        let Ok(catalog) = source.select_order(&order) else {
+            return -1;
+        };
+        *output = Box::into_raw(Box::new(Arc::new(catalog))).cast();
+        0
+    })
 }
 
 unsafe fn clone_catalog(handle: *const c_void) -> Option<Arc<FormatCatalog>> {

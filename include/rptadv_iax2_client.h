@@ -341,6 +341,15 @@ struct rptadv_iax2_client_descriptor_v2 {
      * egress state changes. This query alone does not grant timed-send custody.
      */
     uint64_t (*negotiated_format)(const void *peer);
+    /**
+     * Optional offset168/full176. Select a nonempty ordered subset of distinct
+     * neutral codec profile IDs from a live catalog without reloading its
+     * providers. Success returns a separate handle released by close_catalog.
+     * Failure clears a nonnull output. Calls with the returned handle advertise
+     * its exact order through CODEC PREFS; open_catalog keeps legacy behavior.
+     */
+    int32_t (*select_catalog)(const void *source, const uint32_t *profile_ids,
+                             size_t count, void **catalog);
 };
 
 /**

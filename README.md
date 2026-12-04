@@ -5,6 +5,13 @@ construction/parsing separate from network I/O and codec adapters. Codec
 implementations belong in adapters that use released libraries where available;
 this project does not implement audio codecs.
 
+Client ABI2 callers can check the 176-byte table prefix for the optional
+`select_catalog` operation. An ordered subset retains its own reference to the
+source catalog's verified codec providers. Numeric calls using the selected
+catalog advertise exactly its codecs and order in FORMAT, CAPABILITY, and
+CODEC PREFS. Released callers using `open_catalog` keep the original µ-law-first
+policy. The negotiated format query reports the peer's accepted codec.
+
 The standalone product loads this library for outbound and inbound audio links.
 The optional `dial_account` client-descriptor tail also supports ordinary outgoing
 provider calls with a separate account username, caller identity, destination and
