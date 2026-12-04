@@ -95,8 +95,37 @@ fn numeric_catalog_transaction_commits_pair_override_without_retiring_admission(
     unsafe { api().destroy_configuration_batch.unwrap()(token) };
     assert_eq!(mask("524950", "524951"), None);
 
+    for invalid in [
+        rptadv_iax2_configuration_entry_v2 {
+            struct_size: 0,
+            ..record
+        },
+        rptadv_iax2_configuration_entry_v2 {
+            abi_version: 1,
+            ..record
+        },
+        rptadv_iax2_configuration_entry_v2 {
+            numeric_catalog_count: usize::MAX,
+            ..record
+        },
+        rptadv_iax2_configuration_entry_v2 {
+            numeric_catalogs: ptr::null(),
+            ..record
+        },
+    ] {
+        token = ptr::null_mut();
+        assert_eq!(unsafe { configure(&invalid, 1, &mut token) }, -1);
+        assert!(token.is_null());
+    }
     for invalid_rows in [
         [exact, exact],
+        [
+            rptadv_iax2_numeric_catalog_v1 {
+                local_node: empty,
+                ..exact
+            },
+            rows[1],
+        ],
         [
             rptadv_iax2_numeric_catalog_v1 {
                 remote_node: empty,
