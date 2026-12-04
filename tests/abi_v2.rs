@@ -91,6 +91,27 @@ fn server_descriptor_v2_exposes_listener_operations() {
 }
 
 #[test]
+fn numeric_catalogs_extend_the_released_server_descriptor() {
+    let descriptor = unsafe { &*rptadv_iax2_server_descriptor_v2() };
+    assert!(
+        descriptor.struct_size as usize >= 120,
+        "catalog-aware preparation must follow the 112-byte server prefix"
+    );
+    assert_eq!(
+        std::mem::offset_of!(
+            rptadviax2::ffi::rptadv_iax2_server_descriptor_v2,
+            prepare_configuration_batch_with_catalogs
+        ),
+        112
+    );
+    assert!(
+        descriptor
+            .prepare_configuration_batch_with_catalogs
+            .is_some()
+    );
+}
+
+#[test]
 fn dial_rejects_invalid_options_and_clears_output_handle() {
     let descriptor = unsafe { &*rptadv_iax2_client_descriptor_v2() };
     let dial = descriptor.dial.unwrap();

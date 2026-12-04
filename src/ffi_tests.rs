@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn server_account_operations_extend_the_released_table_prefix() {
     let descriptor = unsafe { &*rptadv_iax2_server_descriptor_v2() };
-    assert_eq!(descriptor.struct_size as usize, 112);
+    assert_eq!(descriptor.struct_size as usize, 120);
     assert_eq!(
         std::mem::offset_of!(
             rptadv_iax2_server_descriptor_v2,

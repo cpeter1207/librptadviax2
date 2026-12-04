@@ -521,6 +521,27 @@ struct rptadv_iax2_configuration_entry_v1 {
     size_t account_count; /**< At most64; empty accounts and nodes disable admission. */
 };
 
+/** Ordered numeric policy keyed by both called and calling identities.
+ * A row with two empty spans provides the listener's numeric default.
+ */
+struct rptadv_iax2_numeric_catalog_v1 {
+    struct rptadv_iax2_bytes_v1 local_node;
+    struct rptadv_iax2_bytes_v1 remote_node;
+    const void *catalog; /**< Live catalog borrowed through preparation. */
+};
+
+/** Exact ABI2 stride. All arrays are copied and catalogs retained during prepare. */
+struct rptadv_iax2_configuration_entry_v2 {
+    uint32_t struct_size;
+    uint32_t abi_version; /**< Exactly2. */
+    void *listener;
+    struct rptadv_iax2_bytes_v1 local_nodes;
+    const struct rptadv_iax2_provider_account_v1 *accounts;
+    size_t account_count;
+    const struct rptadv_iax2_numeric_catalog_v1 *numeric_catalogs;
+    size_t numeric_catalog_count; /**< Zero clears the overrides and default. */
+};
+
 /** Synchronous control operations; no callback is retained. Optional operations
  * share this listener's socket/router and source port. No control mutex is held
  * across foreign callbacks or network/route waits, so policy may reconfigure
@@ -592,6 +613,14 @@ struct rptadv_iax2_server_descriptor_v2 {
      * No configuration token may survive listener destruction or DSO unloading.
      */
     void (*destroy_configuration_batch)(void *token);
+    /** Optional offset112/full120. Prepare a complete replacement including
+     * numeric catalog policies. Commit/destroy use the existing batch token.
+     * Exact called/calling keys override the numeric default. Unmatched calls
+     * use the listener's original catalog if no default was supplied.
+     * Provider accounts continue to use the original listener catalog.
+     */
+    int32_t (*prepare_configuration_batch_with_catalogs)(
+        const struct rptadv_iax2_configuration_entry_v2 *entries, size_t count, void **token);
 };
 
 /** Borrow the immutable listener table while this shared library remains loaded. */

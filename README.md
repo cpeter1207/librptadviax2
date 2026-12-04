@@ -99,6 +99,13 @@ lifetimes. Commit or destroy consumes the token; retain all listeners and their
 DSO until then. Null consumption is harmless; a reused or invalid nonnull token
 violates the caller contract. No Rust mutex guard crosses a C return.
 
+The optional 120-byte server tail `prepare_configuration_batch_with_catalogs`
+copies a complete replacement using the 64-byte ABI2 configuration entries and
+40-byte numeric catalog rows. An exact called/calling numeric pair takes
+precedence over the optional row with both node spans empty. Unmatched calls
+use the catalog provided at bind if no default row was supplied. Existing
+admission policies and configured provider accounts retain their behavior.
+
 This is a listener transaction, not a claim about an external product's commit
 point. The consumer must finish its other fallible preparation and know whether
 product publication occurred before consuming the listener token as a commit.

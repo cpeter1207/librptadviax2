@@ -699,6 +699,15 @@ impl InboundIaxListener {
             .filter(|called| self.local_nodes.iter().any(|node| node == called))
             .unwrap_or(&self.local_nodes[0])
             .to_owned();
+        let calling = unique(&elements, 2)
+            .ok()
+            .flatten()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or_default();
+        let catalog = self
+            .numeric_catalogs
+            .get(&local, calling)
+            .or(self.catalog.as_ref());
         let local_call = self
             .next_available_call()
             .expect("serialized admission retains the earlier free call number");
@@ -708,13 +717,14 @@ impl InboundIaxListener {
             bytes,
             (&local, local_call),
             now_seconds,
-            self.catalog.as_deref(),
+            catalog.map(Arc::as_ref),
             |_| true,
         )
         .expect("same immutable request/source/time passed the token gate above");
         match action {
             InboundNewAction::Reply(reply) => Ok(self.reply_work(remote, reply)),
             InboundNewAction::Accept(mut accepted) => {
+                let catalog = catalog.cloned();
                 let Ok(route) = self.reserve_route(
                     remote,
                     Some(frame.header.source_call_number),
@@ -738,7 +748,7 @@ impl InboundIaxListener {
                         accepted,
                         local,
                         reject,
-                        catalog: self.catalog.clone(),
+                        catalog,
                     },
                 })
             }

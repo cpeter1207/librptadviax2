@@ -1,6 +1,6 @@
 //! Exercise reservations through the real public listener descriptors.
 use super::*;
-use crate::server::configuration_test_support::{Snapshot, snapshot};
+use crate::server::configuration_test_support::{Snapshot, numeric_mask, snapshot};
 
 fn snapshot_fixture(fixture: &Fixture) -> Snapshot {
     let server = unsafe { &*fixture.handle.cast::<ServerHandle>() };
@@ -35,6 +35,126 @@ fn prepare_entries(entries: &[rptadv_iax2_configuration_entry_v1]) -> *mut c_voi
     );
     assert!(!token.is_null());
     token
+}
+
+#[test]
+fn numeric_catalog_transaction_commits_pair_override_without_retiring_admission() {
+    let fixture = Fixture::new();
+    let configure = api().prepare_configuration_batch_with_catalogs.unwrap();
+    let listener = unsafe { &*fixture.handle.cast::<ServerHandle>() };
+    let account = fixture.account();
+    assert_eq!(
+        unsafe { server_set_local_nodes(fixture.handle, b"524950".as_ptr(), 6) },
+        0
+    );
+    let old = snapshot_fixture(&fixture);
+    let base = FormatCatalog::new(
+        Arc::new(
+            CodecCatalog::load(&[ProviderSelection {
+                path: PathBuf::from(std::env::var_os("RPTADV_CODEC_DIR").unwrap_or_default())
+                    .join("librptadv_codec_g711.so.1"),
+                profiles: vec![ProfileId::G711Mu, ProfileId::G711A],
+            }])
+            .unwrap(),
+        ),
+        &[ProfileId::G711Mu, ProfileId::G711A],
+    )
+    .unwrap();
+    let default = Arc::new(base.select_order(&[ProfileId::G711Mu]).unwrap());
+    let selected = Arc::new(base.select_order(&[ProfileId::G711A]).unwrap());
+    let local = rptadv_iax2_bytes_v1::view("524950");
+    let remote = rptadv_iax2_bytes_v1::view("524951");
+    let empty = rptadv_iax2_bytes_v1::view("");
+    let exact = rptadv_iax2_numeric_catalog_v1 {
+        local_node: local,
+        remote_node: remote,
+        catalog: ptr::from_ref(&selected).cast(),
+    };
+    let rows = [
+        exact,
+        rptadv_iax2_numeric_catalog_v1 {
+            local_node: empty,
+            remote_node: empty,
+            catalog: ptr::from_ref(&default).cast(),
+        },
+    ];
+    let record = rptadv_iax2_configuration_entry_v2 {
+        struct_size: size_of::<rptadv_iax2_configuration_entry_v2>() as u32,
+        abi_version: 2,
+        listener: fixture.handle,
+        local_nodes: local,
+        accounts: &account,
+        account_count: 1,
+        numeric_catalogs: rows.as_ptr(),
+        numeric_catalog_count: rows.len(),
+    };
+    let mask = |local, remote| numeric_mask(&listener.0.lock().unwrap(), local, remote);
+    let mut token = ptr::null_mut();
+    assert_eq!(unsafe { configure(&record, 1, &mut token) }, 0);
+    assert_eq!(mask("524950", "524951"), None);
+    unsafe { api().destroy_configuration_batch.unwrap()(token) };
+    assert_eq!(mask("524950", "524951"), None);
+
+    for invalid_rows in [
+        [exact, exact],
+        [
+            rptadv_iax2_numeric_catalog_v1 {
+                remote_node: empty,
+                ..exact
+            },
+            rows[1],
+        ],
+        [
+            rptadv_iax2_numeric_catalog_v1 {
+                local_node: remote,
+                ..exact
+            },
+            rows[1],
+        ],
+        [
+            rptadv_iax2_numeric_catalog_v1 {
+                remote_node: rptadv_iax2_bytes_v1::view("invalid"),
+                ..exact
+            },
+            rows[1],
+        ],
+        [
+            rptadv_iax2_numeric_catalog_v1 {
+                catalog: ptr::null(),
+                ..exact
+            },
+            rows[1],
+        ],
+        [
+            rptadv_iax2_numeric_catalog_v1 {
+                local_node: rptadv_iax2_bytes_v1 {
+                    length: 256,
+                    ..local
+                },
+                ..exact
+            },
+            rows[1],
+        ],
+    ] {
+        let invalid = rptadv_iax2_configuration_entry_v2 {
+            numeric_catalogs: invalid_rows.as_ptr(),
+            ..record
+        };
+        assert_eq!(unsafe { configure(&invalid, 1, &mut token) }, -1);
+        assert!(token.is_null());
+    }
+    assert_eq!(unsafe { configure(&record, 1, &mut token) }, 0);
+    drop(selected);
+    drop(default);
+    unsafe { api().commit_configuration_batch.unwrap()(token) };
+    assert!(old.numeric_live());
+    assert_eq!(mask("524950", "524951"), Some(8));
+    assert_eq!(mask("524950", "503684"), Some(4));
+    assert_eq!(
+        unsafe { server_set_local_nodes(fixture.handle, b"524952".as_ptr(), 6) },
+        0
+    );
+    assert_eq!(mask("524950", "524951"), Some(4));
 }
 
 #[test]
