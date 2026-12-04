@@ -726,6 +726,7 @@ fn linked_peer(remote: SocketAddr) -> IaxPeer {
         remote_call: 5678,
         format: IAX_FORMAT_ULAW,
         codecs: None,
+        linear_pcm: None,
         connected_at: Instant::now(),
         setup: OutboundCallSetup::for_inbound_call(1234, 5678).unwrap(),
         pending_reliable: VecDeque::new(),
@@ -748,6 +749,25 @@ fn linked_peer(remote: SocketAddr) -> IaxPeer {
     };
     peer.compose_codec(crate::ffi::test_peer_catalog()).unwrap();
     peer
+}
+
+#[test]
+fn low_linear_extension_exposes_an_eight_khz_host_boundary() {
+    use crate::codec::providers::{CodecCatalog, ProfileId, ProviderSelection};
+    use crate::formats::FormatCatalog;
+    use std::{path::PathBuf, sync::Arc};
+
+    let directory = PathBuf::from(std::env::var_os("RPTADV_CODEC_DIR").unwrap_or_default());
+    let codecs = CodecCatalog::load(&[ProviderSelection {
+        path: directory.join("librptadv_codec_pcm.so.1"),
+        profiles: vec![ProfileId::Pcm16],
+    }])
+    .unwrap();
+    let catalog = FormatCatalog::new(Arc::new(codecs), &[ProfileId::Pcm16]).unwrap();
+    let mut peer = linked_peer("127.0.0.1:12345".parse().unwrap());
+    peer.compose_linear(&catalog, 187).unwrap();
+    assert_eq!(peer.negotiated_linear_rate_hz(), 187);
+    assert_eq!(peer.sample_rate_hz(), 8000);
 }
 
 fn shared_peer(remote: SocketAddr) -> (IaxPeer, crate::ingress::IngressProducer) {

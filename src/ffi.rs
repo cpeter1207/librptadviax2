@@ -113,6 +113,16 @@ pub struct rptadv_iax2_timed_send_v1 {
     pub reserved: u32,
 }
 
+/// A preferred exact signed-linear wire rate and its order among standard codecs.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rptadv_iax2_linear_rate_v1 {
+    /// Whole samples per second.
+    pub rate_hz: u32,
+    /// Number of standard choices ahead of this rate.
+    pub before_standard: u32,
+}
+
 /// One explicit bidirectional neutral profile and its trusted provider path.
 #[repr(C)]
 pub struct rptadv_iax2_codec_selection_v2 {
@@ -307,6 +317,19 @@ pub struct rptadv_iax2_client_descriptor_v2 {
     /// Profiles are neutral codec IDs from the base catalog's loaded providers.
     pub select_catalog:
         Option<unsafe extern "C" fn(*const c_void, *const u32, usize, *mut *mut c_void) -> i32>,
+    /// Optional offset176/full184. Select ordinary choices and exact linear rates.
+    pub select_catalog_with_linear_rates: Option<
+        unsafe extern "C" fn(
+            *const c_void,
+            *const u32,
+            usize,
+            *const rptadv_iax2_linear_rate_v1,
+            usize,
+            *mut *mut c_void,
+        ) -> i32,
+    >,
+    /// Optional offset184/full192. Exact extended wire rate, zero for a standard codec.
+    pub negotiated_linear_rate_hz: Option<unsafe extern "C" fn(*const c_void) -> u32>,
 }
 
 /// Caller-owned options for a single UDP endpoint serving configured local nodes.
@@ -449,6 +472,8 @@ const DESCRIPTOR: rptadv_iax2_client_descriptor_v2 = rptadv_iax2_client_descript
     retire_egress: Some(retire_egress),
     negotiated_format: Some(negotiated_format),
     select_catalog: Some(select_catalog),
+    select_catalog_with_linear_rates: Some(select_catalog_with_linear_rates),
+    negotiated_linear_rate_hz: Some(negotiated_linear_rate_hz),
 };
 
 const SERVER_DESCRIPTOR: rptadv_iax2_server_descriptor_v2 = rptadv_iax2_server_descriptor_v2 {
@@ -548,18 +573,32 @@ unsafe extern "C" fn select_catalog(
     count: usize,
     output: *mut *mut c_void,
 ) -> i32 {
+    unsafe { select_catalog_with_linear_rates(source, profiles, count, ptr::null(), 0, output) }
+}
+
+unsafe extern "C" fn select_catalog_with_linear_rates(
+    source: *const c_void,
+    profiles: *const u32,
+    count: usize,
+    rates: *const rptadv_iax2_linear_rate_v1,
+    rate_count: usize,
+    output: *mut *mut c_void,
+) -> i32 {
     boundary(-1, || {
         let Some(output) = (unsafe { output.as_mut() }) else {
             return -1;
         };
         *output = ptr::null_mut();
-        if count > crate::formats::FORMATS.len() {
+        if count > crate::formats::FORMATS.len() || rate_count > 48000 {
             return -1;
         }
         let Some(source) = (unsafe { source.cast::<Arc<FormatCatalog>>().as_ref() }) else {
             return -1;
         };
         let Some(profiles) = (unsafe { input_slice(profiles, count) }) else {
+            return -1;
+        };
+        let Some(rates) = (unsafe { input_slice(rates, rate_count) }) else {
             return -1;
         };
         let Some(order) = profiles
@@ -569,7 +608,21 @@ unsafe extern "C" fn select_catalog(
         else {
             return -1;
         };
-        let Ok(catalog) = source.select_order(&order) else {
+        let catalog = if rates.is_empty() {
+            source.select_order(&order)
+        } else {
+            source.select_with_linear_rates(
+                &order,
+                rates
+                    .iter()
+                    .map(|rate| crate::formats::LinearRate {
+                        rate_hz: rate.rate_hz,
+                        before_standard: rate.before_standard,
+                    })
+                    .collect(),
+            )
+        };
+        let Ok(catalog) = catalog else {
             return -1;
         };
         *output = Box::into_raw(Box::new(Arc::new(catalog))).cast();
@@ -728,6 +781,12 @@ unsafe extern "C" fn dial(
 unsafe extern "C" fn negotiated_format(peer: *const c_void) -> u64 {
     boundary(0, || {
         unsafe { peer.cast::<IaxPeer>().as_ref() }.map_or(0, IaxPeer::format)
+    })
+}
+
+unsafe extern "C" fn negotiated_linear_rate_hz(peer: *const c_void) -> u32 {
+    boundary(0, || {
+        unsafe { peer.cast::<IaxPeer>().as_ref() }.map_or(0, IaxPeer::negotiated_linear_rate_hz)
     })
 }
 

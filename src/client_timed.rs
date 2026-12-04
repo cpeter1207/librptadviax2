@@ -176,10 +176,11 @@ impl IaxPeer {
             if self.timed.clock_revoked {
                 None
             } else {
-                self.timed.last_span.birth(
+                self.timed.last_span.birth_with_age(
                     input.host_clock_epoch,
                     input.reference_now_ns,
                     Instant::now(),
+                    self.timed_maximum_age(),
                 )
             }
         } else {
@@ -202,17 +203,36 @@ impl IaxPeer {
     }
 
     fn timed_media_expired(&self, now: Instant) -> bool {
+        let limit = self.timed_maximum_age();
         self.timed
             .history_receipt
-            .is_some_and(|receipt| receipt.expired(now))
-            || self.direct_pcm.span.expired(now)
+            .is_some_and(|receipt| receipt.expired_after(now, limit))
+            || self.direct_pcm.span.expired_after(now, limit)
             || self.pending_events.iter().any(|event| {
-                event.is_media() && event.receipt().is_some_and(|receipt| receipt.expired(now))
+                event.is_media()
+                    && event
+                        .receipt()
+                        .is_some_and(|receipt| receipt.expired_after(now, limit))
             })
             || self
                 .playout
                 .as_ref()
-                .is_some_and(|playout| playout.retained_expired(now))
+                .is_some_and(|playout| playout.retained_expired(now, limit))
+            || self
+                .linear_pcm
+                .as_ref()
+                .and_then(crate::linear::Media::pending_receipt)
+                .is_some_and(|instant| {
+                    crate::source_time::Receipt { instant }.expired_after(now, limit)
+                })
+    }
+
+    fn timed_maximum_age(&self) -> std::time::Duration {
+        let standard = crate::source_time::MAXIMUM_AGE;
+        self.linear_pcm.as_ref().map_or(standard, |media| {
+            let interval = crate::linear::packet_interval_ms(media.rate());
+            standard.max(std::time::Duration::from_millis(u64::from(interval) + 100))
+        })
     }
 
     pub(super) fn retire_timed_media(&mut self) -> Result<(), DialError> {
@@ -223,6 +243,9 @@ impl IaxPeer {
         self.timed.cursor = 0;
         self.timed.cutoff = Some(Instant::now());
         self.direct_pcm = super::PacketPcm::default();
+        if let Some(media) = &mut self.linear_pcm {
+            media.reset_receive();
+        }
         self.service.early_remaining = self
             .pending_events
             .iter()
@@ -260,12 +283,17 @@ impl IaxPeer {
             .map(|receipt| receipt.instant)
             .chain(self.timed.history_receipt.map(|receipt| receipt.instant))
             .chain(
+                self.linear_pcm
+                    .as_ref()
+                    .and_then(crate::linear::Media::pending_receipt),
+            )
+            .chain(
                 self.playout
                     .as_ref()
                     .and_then(|playout| playout.original_deadline()),
             )
             .min()
-            .and_then(|instant| instant.checked_add(crate::source_time::MAXIMUM_AGE))
+            .and_then(|instant| instant.checked_add(self.timed_maximum_age()))
     }
 
     /// Untimed peers have no source-age cutoff; absent receipts are not retired.

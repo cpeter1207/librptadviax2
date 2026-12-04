@@ -2,6 +2,7 @@
 use crate::{
     codec::providers::{CodecCatalog, ProfileId},
     information_elements::InformationElement,
+    linear::{self, Exchange},
 };
 use std::sync::Arc;
 
@@ -117,6 +118,8 @@ pub enum NegotiationError {
     Missing(ProfileId),
     /// A profile appears twice in host preference order.
     Duplicate(ProfileId),
+    /// The requested signed-linear cadence or priority is invalid.
+    InvalidLinearRate,
     /// Peer and host have no selected format in common.
     NoCommonFormat,
 }
@@ -125,7 +128,15 @@ pub struct FormatCatalog {
     codecs: Arc<CodecCatalog>,
     preference: Vec<ProfileId>,
     ordered_offer: bool,
+    linear_rates: Vec<LinearRate>,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct LinearRate {
+    pub(crate) rate_hz: u32,
+    pub(crate) before_standard: u32,
+}
+
 impl FormatCatalog {
     /// Validate host policy off audio, retaining mu-law first when selected.
     pub fn new(codecs: Arc<CodecCatalog>, order: &[ProfileId]) -> Result<Self, NegotiationError> {
@@ -138,10 +149,47 @@ impl FormatCatalog {
     }
 
     pub(crate) fn select_order(&self, order: &[ProfileId]) -> Result<Self, NegotiationError> {
+        self.select_with_linear_rates(order, Vec::new())
+    }
+
+    pub(crate) fn select_with_linear_rates(
+        &self,
+        order: &[ProfileId],
+        linear_rates: Vec<LinearRate>,
+    ) -> Result<Self, NegotiationError> {
         if let Some(&id) = order.iter().find(|id| !self.preference.contains(id)) {
             return Err(NegotiationError::Missing(id));
         }
-        Self::ordered(Arc::clone(&self.codecs), order)
+        let mut catalog = if order.is_empty() && !linear_rates.is_empty() {
+            Self {
+                codecs: Arc::clone(&self.codecs),
+                preference: Vec::new(),
+                ordered_offer: true,
+                linear_rates: Vec::new(),
+            }
+        } else {
+            Self::ordered(Arc::clone(&self.codecs), order)?
+        };
+        if !linear_rates.is_empty() && self.codecs.profile(ProfileId::Pcm16).is_none() {
+            return Err(NegotiationError::Missing(ProfileId::Pcm16));
+        }
+        for (position, rate) in linear_rates.iter().enumerate() {
+            if !(1..=48000).contains(&rate.rate_hz)
+                || rate.before_standard as usize > order.len()
+                || linear_rates[..position].iter().any(|prior| {
+                    rate.rate_hz == prior.rate_hz || rate.before_standard < prior.before_standard
+                })
+            {
+                return Err(NegotiationError::InvalidLinearRate);
+            }
+        }
+        if linear::alternate_rates(linear_rates.iter().skip(1).map(|rate| rate.rate_hz)).len()
+            > u8::MAX as usize
+        {
+            return Err(NegotiationError::InvalidLinearRate);
+        }
+        catalog.linear_rates = linear_rates;
+        Ok(catalog)
     }
 
     fn ordered(codecs: Arc<CodecCatalog>, order: &[ProfileId]) -> Result<Self, NegotiationError> {
@@ -162,6 +210,7 @@ impl FormatCatalog {
             codecs,
             preference,
             ordered_offer: true,
+            linear_rates: Vec::new(),
         })
     }
     /// Configured phone providers deliberately expose only PCMU/PCMA at 8 kHz.
@@ -188,11 +237,12 @@ impl FormatCatalog {
             codecs: self.codecs.clone(),
             preference,
             ordered_offer: false,
+            linear_rates: Vec::new(),
         })
     }
 
     pub(crate) fn append_codec_preferences(&self, payload: &mut Vec<u8>) {
-        if self.ordered_offer {
+        if self.ordered_offer && !self.preference.is_empty() {
             payload.extend_from_slice(&[CODEC_PREFERENCES_IE, self.preference.len() as u8]);
             payload.extend(self.preference.iter().map(|id| {
                 let position = FORMATS
@@ -203,6 +253,35 @@ impl FormatCatalog {
                 b'A' + position
             }));
         }
+    }
+
+    pub(crate) fn append_linear_offer(&self, payload: &mut Vec<u8>) {
+        if let Some(rate) = self.linear_rates.first() {
+            linear::append(payload, Exchange::Offer, rate.rate_hz as u16);
+            let alternatives =
+                linear::alternate_rates(self.linear_rates.iter().skip(1).map(|rate| rate.rate_hz));
+            linear::append_alternates(payload, &alternatives);
+        }
+    }
+
+    pub(crate) fn select_inbound(&self, offered: u64, rates: &[u16]) -> Option<(u64, Option<u16>)> {
+        let standard = self
+            .preference
+            .iter()
+            .enumerate()
+            .map(|(position, &id)| (position, IaxFormat::for_profile(id).0))
+            .find(|(_, format)| offered & format != 0);
+        if let Some(choice) = self
+            .linear_rates
+            .iter()
+            .find(|choice| rates.contains(&(choice.rate_hz as u16)))
+            .filter(|choice| {
+                standard.is_none_or(|(index, _)| choice.before_standard as usize <= index)
+            })
+        {
+            return Some((linear::FORMAT, Some(choice.rate_hz as u16)));
+        }
+        standard.map(|(_, format)| (format, None))
     }
 
     /// Retained neutral provider catalog; codec state remains per connection.

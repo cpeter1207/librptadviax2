@@ -66,6 +66,182 @@ fn formats_inbound_listener_uses_the_same_verified_catalog() {
 }
 
 #[test]
+fn linear_extension_connects_both_directions_and_can_fall_back_to_opus() {
+    thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(check_linear_extension_loopback)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn check_linear_extension_loopback() {
+    use crate::{
+        client::{DialOptions, IaxPeerEvent, MediaSend, dial},
+        codec::providers::{CodecCatalog, ProfileId, ProviderSelection},
+        formats::{FormatCatalog, IaxFormat, LinearRate},
+    };
+    use std::path::PathBuf;
+
+    let directory = PathBuf::from(std::env::var_os("RPTADV_CODEC_DIR").unwrap_or_default());
+    let codecs = CodecCatalog::load(&[
+        ProviderSelection {
+            path: directory.join("librptadv_codec_pcm.so.1"),
+            profiles: vec![ProfileId::Pcm16],
+        },
+        ProviderSelection {
+            path: directory.join("librptadv_codec_opus.so.1"),
+            profiles: vec![ProfileId::Opus],
+        },
+    ])
+    .unwrap();
+    let base = FormatCatalog::new(Arc::new(codecs), &[ProfileId::Pcm16, ProfileId::Opus]).unwrap();
+    for rate in [48000, 12345, 7999, 187, 1, 0] {
+        let configured = (rate != 0)
+            .then_some(LinearRate {
+                rate_hz: rate,
+                before_standard: 0,
+            })
+            .into_iter()
+            .collect();
+        let listener_catalog = Arc::new(
+            base.select_with_linear_rates(&[ProfileId::Opus], configured)
+                .unwrap(),
+        );
+        let mut listener = InboundIaxListener::bind_with_catalog(
+            "127.0.0.1:0".parse().unwrap(),
+            &["524950".to_owned()],
+            listener_catalog,
+        )
+        .unwrap();
+        let remote = listener.local_addr().unwrap();
+        let caller_catalog = Arc::new(
+            base.select_with_linear_rates(
+                &[ProfileId::Opus],
+                vec![
+                    LinearRate {
+                        rate_hz: 48000,
+                        before_standard: 0,
+                    },
+                    LinearRate {
+                        rate_hz: 12345,
+                        before_standard: 0,
+                    },
+                    LinearRate {
+                        rate_hz: 7999,
+                        before_standard: 0,
+                    },
+                    LinearRate {
+                        rate_hz: 187,
+                        before_standard: 0,
+                    },
+                    LinearRate {
+                        rate_hz: 1,
+                        before_standard: 0,
+                    },
+                ],
+            )
+            .unwrap(),
+        );
+        let caller = thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                dial(
+                    DialOptions {
+                        remote,
+                        local_call: 123,
+                        local_node: "524951",
+                        remote_node: "524950",
+                        secret: "",
+                        timeout: Duration::from_secs(2),
+                    },
+                    caller_catalog,
+                )
+            })
+            .unwrap();
+        let mut inbound = send_until_event(|| match listener.poll(100, |_| true).unwrap() {
+            ListenerEvent::Accepted(peer) => Some(peer.into_peer()),
+            _ => None,
+        });
+        let mut outbound = caller.join().unwrap().unwrap();
+        let format = if rate == 0 {
+            IaxFormat::for_profile(ProfileId::Opus).0
+        } else {
+            crate::linear::FORMAT
+        };
+        for peer in [&inbound, &outbound] {
+            assert_eq!(peer.format(), format);
+            assert_eq!(peer.negotiated_linear_rate_hz(), rate);
+            assert_eq!(
+                peer.sample_rate_hz(),
+                if rate == 0 { 48000 } else { rate.max(8000) }
+            );
+        }
+        if rate == 0 {
+            continue;
+        }
+        let mut frame = [0; 960];
+        let mut pcm = [0.0; 480];
+        let interval = crate::linear::packet_interval_ms(rate);
+        for index in 0..3 {
+            let wire_first = index * rate * interval / 1000;
+            let wire_end = (index + 1) * rate * interval / 1000;
+            let wire_frames = wire_end - wire_first;
+            let (host_input, host_output) = if rate < 8000 {
+                (
+                    interval * 8,
+                    wire_end * 8000 / rate - wire_first * 8000 / rate,
+                )
+            } else {
+                (wire_frames, wire_frames)
+            };
+            for forward in [true, false] {
+                let (send, receive) = if forward {
+                    (&mut outbound, &mut inbound)
+                } else {
+                    (&mut inbound, &mut outbound)
+                };
+                let encoded = send
+                    .prepare_audio(&vec![0.25; host_input as usize], &mut frame, false)
+                    .unwrap();
+                assert_eq!(
+                    (encoded.packet_frames, encoded.source_frames),
+                    (host_input, host_input)
+                );
+                assert_eq!(encoded.encoded_bytes, wire_frames as usize * 2);
+                assert_eq!(
+                    send.send_prepared_audio(
+                        &frame[..encoded.encoded_bytes],
+                        host_input,
+                        100 + index * interval
+                    )
+                    .unwrap(),
+                    MediaSend::Accepted
+                );
+                let mut remaining = host_output as usize;
+                while remaining != 0 {
+                    let decoded = send_until_event(|| {
+                        listener.poll(100, |_| true).unwrap();
+                        if let IaxPeerEvent::Audio(count) =
+                            receive.poll_event(&mut pcm, &mut []).unwrap()
+                        {
+                            Some(count)
+                        } else {
+                            None
+                        }
+                    });
+                    if rate < 8000 {
+                        assert!(decoded <= 160);
+                    }
+                    assert!(pcm[..decoded].iter().all(|&sample| sample == 0.25));
+                    remaining = remaining.checked_sub(decoded).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn local_node_configuration_requires_unique_decimal_nodes() {
     assert!(valid_local_nodes(&[
         "524950".to_owned(),

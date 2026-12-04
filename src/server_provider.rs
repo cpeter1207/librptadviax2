@@ -250,7 +250,17 @@ impl PreparedRoute {
             peer.authenticated_inbound().map_err(AccountError::Call)?;
         }
         if let Some(catalog) = catalog {
-            peer.compose_codec(catalog).map_err(AccountError::Call)?;
+            let accept = parse_full_frame_packet(&packet).map_err(|_| AccountError::Protocol)?;
+            let elements =
+                parse_information_elements(accept.payload).map_err(|_| AccountError::Protocol)?;
+            let rate = crate::linear::parse(&elements, crate::linear::Exchange::Accept)
+                .map_err(|_| AccountError::Protocol)?;
+            if let Some(rate) = rate {
+                peer.compose_linear(catalog, rate)
+                    .map_err(AccountError::Call)?;
+            } else {
+                peer.compose_codec(catalog).map_err(AccountError::Call)?;
+            }
         }
         let ownership = self.ownership.clone();
         #[cfg(test)]

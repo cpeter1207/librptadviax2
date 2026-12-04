@@ -288,8 +288,11 @@ dependencies = [
 
 [[package]]
 name = "rptadv-jitter-client"
-version = "0.1.0-alpha24"
-source = "git+https://github.com/cpeter1207/rpt_advanced?rev=24a050878a4794138e0ecad346a63e7eca3d4292#24a050878a4794138e0ecad346a63e7eca3d4292"
+version = "0.1.0-alpha25"
+source = "git+https://github.com/cpeter1207/rpt_advanced?rev=b505521929002cd60e8c79bb0788a6b33bdf1ee2#b505521929002cd60e8c79bb0788a6b33bdf1ee2"
+dependencies = [
+ "libloading",
+]
 
 [[package]]
 name = "rptadviax2"

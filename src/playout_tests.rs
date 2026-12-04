@@ -21,8 +21,10 @@ fn accepted_original_receipts_have_a_separate_bounded_metadata_budget() {
         let (_, _, receipt) = clock.receive(&receiver, &mut payload).unwrap();
         let receipt = receipt.unwrap();
         let result = playout.put_received(
-            index * 20,
-            false,
+            MediaPosition::Iax {
+                timestamp: index * 20,
+                mini: false,
+            },
             receipt.instant,
             &payload,
             None,

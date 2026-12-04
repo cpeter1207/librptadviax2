@@ -204,6 +204,11 @@ struct rptadv_iax2_timed_send_v1 {
 };
 
 /** One explicitly selected bidirectional neutral profile. */
+struct rptadv_iax2_linear_rate_v1 {
+    uint32_t rate_hz; /**< Exact wire samples per second. */
+    uint32_t before_standard; /**< Number of standard choices preceding this rate. */
+};
+
 struct rptadv_iax2_codec_selection_v2 {
     uint32_t struct_size; /**< Complete readable record size. */
     uint32_t profile_id; /**< Neutral codec ID, not an IAX format bit. */
@@ -350,6 +355,15 @@ struct rptadv_iax2_client_descriptor_v2 {
      */
     int32_t (*select_catalog)(const void *source, const uint32_t *profile_ids,
                              size_t count, void **catalog);
+    /** Optional offset176/full184. Supply ordered ordinary IDs and exact extended
+     * PCM rates. Zero ordinary IDs permits extended-only negotiation. Requires
+     * a verified signed-linear provider in the source catalog. */
+    int32_t (*select_catalog_with_linear_rates)(
+        const void *source, const uint32_t *profile_ids, size_t count,
+        const struct rptadv_iax2_linear_rate_v1 *rates, size_t rate_count, void **catalog);
+    /** Optional offset184/full192. The confirmed extended wire rate, or zero for
+     * a standard format or NULL handle. */
+    uint32_t (*negotiated_linear_rate_hz)(const void *peer);
 };
 
 /**
