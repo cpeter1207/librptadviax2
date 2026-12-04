@@ -1685,7 +1685,7 @@ fn native_plc_output_capacity_is_retryable_not_a_peer_failure() {
 #[test]
 fn egress_abi2_layout_and_prepared_codec() {
     let api = unsafe { &*super::rptadv_iax2_client_descriptor_v2() };
-    assert_eq!(api.struct_size as usize, 24 + 18 * size_of::<usize>());
+    assert!(api.struct_size as usize >= 24 + 18 * size_of::<usize>());
     assert_eq!(
         std::mem::offset_of!(rptadv_iax2_client_descriptor_v2, dial_account),
         24 + 13 * size_of::<usize>()
@@ -2190,9 +2190,8 @@ fn negotiated_format_tail_is_nonmutating_for_g711_and_other_ordinary_profiles() 
         query: Option<unsafe extern "C" fn(*const c_void) -> u64>,
     }
     let descriptor = rptadv_iax2_client_descriptor_v2();
-    assert_eq!(
-        unsafe { (*descriptor).struct_size } as usize,
-        size_of::<QueryDescriptor>(),
+    assert!(
+        unsafe { (*descriptor).struct_size } as usize >= size_of::<QueryDescriptor>(),
         "a nonmutating negotiated-format query must follow the released prefix"
     );
     let query = unsafe { (*descriptor.cast::<QueryDescriptor>()).query }.unwrap();

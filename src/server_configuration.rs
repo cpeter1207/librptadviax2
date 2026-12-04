@@ -54,9 +54,12 @@ impl NumericCatalogs {
             })
     }
 
-    pub(super) fn retain_for(&mut self, local_nodes: &[String]) {
+    pub(super) fn retained_for(&self, local_nodes: &[String]) -> Option<Self> {
+        let keep = |row: &NumericCatalog| row.0.is_empty() || local_nodes.contains(&row.0);
         self.0
-            .retain(|row| row.0.is_empty() || local_nodes.contains(&row.0));
+            .iter()
+            .any(|row| !keep(row))
+            .then(|| Self(self.0.iter().filter(|row| keep(row)).cloned().collect()))
     }
 }
 
@@ -73,6 +76,7 @@ impl InboundIaxListener {
             return Err(AccountError::InvalidOptions);
         }
         let accounts = self.prepare_accounts(configs.into_iter().map(Cow::Owned))?;
+        let catalogs = catalogs.or_else(|| self.numeric_catalogs.retained_for(&local_nodes));
         let numeric = (self.local_nodes != local_nodes).then(|| (local_nodes, Life::new()));
         Ok(PreparedConfiguration {
             accounts,
@@ -87,17 +91,16 @@ impl InboundIaxListener {
     }
 
     /// Commit or abort under all batch locks; this path cannot allocate or call foreign code.
-    pub(crate) fn finish_configuration(&mut self, prepared: Option<PreparedConfiguration>) {
+    pub(crate) fn finish_configuration(&mut self, prepared: Option<&mut PreparedConfiguration>) {
         if let Some(prepared) = prepared {
-            self.replace_accounts(prepared.accounts);
-            if let Some((nodes, life)) = prepared.numeric {
+            self.replace_accounts(std::mem::take(&mut prepared.accounts));
+            if let Some((nodes, life)) = prepared.numeric.take() {
                 self.legacy_admission.retire();
                 self.legacy_admission = life;
-                self.numeric_catalogs.retain_for(&nodes);
                 self.local_nodes = nodes;
             }
-            if let Some(catalogs) = prepared.catalogs {
-                self.numeric_catalogs = catalogs;
+            if let Some(catalogs) = &mut prepared.catalogs {
+                std::mem::swap(&mut self.numeric_catalogs, catalogs);
             }
         }
         self.configuration_reserved = false;

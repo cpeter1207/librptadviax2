@@ -38,6 +38,16 @@ fn linear_extension_accepts_only_a_confirmed_exact_rate_without_standard_fallbac
         setup.receive(&incoming(IaxCommand::Accept, 0, 1, &legacy), 10, "unused"),
         Err(CallSetupError::UnacceptedFormat { format: anchor })
     );
+    let mut wrong_rate = legacy.clone();
+    crate::linear::append(&mut wrong_rate, crate::linear::Exchange::Accept, 44100);
+    assert_eq!(
+        setup.receive(
+            &incoming(IaxCommand::Accept, 0, 1, &wrong_rate),
+            10,
+            "unused"
+        ),
+        Err(CallSetupError::UnacceptedFormat { format: anchor })
+    );
     let mut extended = legacy;
     extended.extend_from_slice(
         &serialize_information_elements(&[

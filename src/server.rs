@@ -405,6 +405,13 @@ impl InboundIaxListener {
 
     /// Replace local identities for future calls; established peer routes remain active.
     pub fn set_local_nodes(&mut self, local_nodes: &[String]) -> Result<(), ListenerError> {
+        self.replace_local_nodes(local_nodes).map(drop)
+    }
+
+    pub(crate) fn replace_local_nodes(
+        &mut self,
+        local_nodes: &[String],
+    ) -> Result<Option<NumericCatalogs>, ListenerError> {
         if self.configuration_reserved {
             return Err(ListenerError::Provider(AccountError::Busy));
         }
@@ -415,10 +422,14 @@ impl InboundIaxListener {
         if self.local_nodes != local_nodes {
             self.legacy_admission.retire();
             self.legacy_admission = Life::new();
-            self.numeric_catalogs.retain_for(local_nodes);
+            let retired = self
+                .numeric_catalogs
+                .retained_for(local_nodes)
+                .map(|catalogs| std::mem::replace(&mut self.numeric_catalogs, catalogs));
             self.local_nodes = local_nodes.to_vec();
+            return Ok(retired);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Atomically replace validated copied accounts, retiring each changed owner.

@@ -718,9 +718,11 @@ unsafe extern "C" fn server_set_local_nodes(
         } else {
             nodes.split(',').map(str::to_owned).collect::<Vec<_>>()
         };
-        server.0.lock().map_or(-1, |mut listener| {
-            listener.set_local_nodes(&nodes).map_or_else(|_| -1, |_| 0)
-        })
+        let result = match server.0.lock() {
+            Ok(mut listener) => listener.replace_local_nodes(&nodes),
+            Err(_) => return -1,
+        };
+        result.map_or(-1, |_| 0)
     })
 }
 

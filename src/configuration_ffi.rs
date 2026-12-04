@@ -279,13 +279,15 @@ unsafe fn finish(token: *mut c_void, commit: bool) {
     // SAFETY: this exact unique token is consumed once, with all listeners still retained.
     let PreparedBatch {
         listeners,
-        replacements,
+        mut replacements,
         lock_storage,
     } = unsafe { *Box::from_raw(token.cast::<PreparedBatch>()) };
     let mut guards = lock_all(&listeners, lock_storage);
-    for (listener, replacement) in guards.iter_mut().zip(replacements) {
+    for (listener, replacement) in guards.iter_mut().zip(&mut replacements) {
         listener.finish_configuration(commit.then_some(replacement));
     }
+    // Dropping the old catalogs may unload a provider library.
+    drop(guards);
 }
 
 pub(super) unsafe extern "C" fn commit(token: *mut c_void) {

@@ -203,12 +203,13 @@ struct rptadv_iax2_timed_send_v1 {
     uint32_t reserved; /**< Zero. */
 };
 
-/** One explicitly selected bidirectional neutral profile. */
+/** One exact extended signed-linear choice. */
 struct rptadv_iax2_linear_rate_v1 {
     uint32_t rate_hz; /**< Exact wire samples per second. */
     uint32_t before_standard; /**< Number of standard choices preceding this rate. */
 };
 
+/** One explicitly selected bidirectional neutral profile. */
 struct rptadv_iax2_codec_selection_v2 {
     uint32_t struct_size; /**< Complete readable record size. */
     uint32_t profile_id; /**< Neutral codec ID, not an IAX format bit. */
