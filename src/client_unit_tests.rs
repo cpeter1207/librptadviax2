@@ -735,6 +735,8 @@ fn linked_peer(remote: SocketAddr) -> IaxPeer {
         service: super::service::State::default(),
         direct_pcm: super::PacketPcm::default(),
         incoming_receipt: None,
+        explicit_unkey_serial: 0,
+        explicit_key_unkey_serial: None,
         timed: super::timed::State::default(),
         egress: super::egress::State::default(),
         answered: true,
@@ -835,6 +837,7 @@ fn low_linear_peer_reports_host_sized_gaps_without_writing_samples() {
     let mut peer = linked_peer("127.0.0.1:4567".parse().unwrap());
     peer.compose_linear(&linear_catalog(), 4000).unwrap();
     unsafe { peer.configure_jitter(fixture.descriptor()) }.unwrap();
+    assert!(peer.observe_radio_rendered().unwrap().is_none());
     let mut pcm = [42.0; 160];
     assert_eq!(
         peer.release_voice(
@@ -844,7 +847,9 @@ fn low_linear_peer_reports_host_sized_gaps_without_writing_samples() {
                 timestamp: 0,
                 offset: 0,
                 length: 2,
-                mini: true
+                mini: true,
+                unkey_serial: 0,
+                keyed_at_admission: false,
             },
             &mut pcm
         )
@@ -857,6 +862,7 @@ fn low_linear_peer_reports_host_sized_gaps_without_writing_samples() {
         super::IaxPeerEvent::Gap(40)
     );
     assert_eq!(pcm, [42.0; 160]);
+    assert!(peer.observe_radio_rendered().unwrap().is_none());
 }
 
 #[test]
@@ -875,10 +881,11 @@ fn low_linear_peer_retires_expired_audio_at_its_extended_deadline() {
     let first = peer.poll_timed(&mut pcm, &mut [], input).unwrap();
     assert_eq!(first.media_epoch, 1);
     let instant = Instant::now() - Duration::from_millis(1500);
-    peer.linear_pcm
-        .as_mut()
-        .unwrap()
-        .receive_audio(&[0.25], Span::new(Some(Receipt { instant })));
+    peer.linear_pcm.as_mut().unwrap().receive_audio(
+        &[0.25],
+        Span::new(Some(Receipt { instant })),
+        None,
+    );
     assert_eq!(
         peer.timed_deadline(),
         Some(instant + Duration::from_millis(1100))

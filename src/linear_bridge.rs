@@ -3,6 +3,7 @@
 use crate::{
     client::{DialError, IaxPeerEvent},
     codec::providers::{EncodeResult, Encoder, Error, Status},
+    playout::AcceptedOriginal,
     source_time::Span,
 };
 
@@ -109,6 +110,7 @@ pub(super) struct Receive {
     repeat: usize,
     gap: usize,
     pub(super) span: Span,
+    pub(super) radio: Option<AcceptedOriginal>,
 }
 
 impl Receive {
@@ -123,6 +125,7 @@ impl Receive {
             repeat: 0,
             gap: 0,
             span: Span::default(),
+            radio: None,
         }
     }
 
@@ -136,16 +139,18 @@ impl Receive {
         self.gap != 0 || self.repeat != 0 || self.position < self.length
     }
 
-    pub(super) fn audio(&mut self, decoded: &[f32], span: Span) {
+    pub(super) fn audio(&mut self, decoded: &[f32], span: Span, radio: Option<AcceptedOriginal>) {
         self.source[..decoded.len()].copy_from_slice(decoded);
         self.position = 0;
         self.length = decoded.len();
         self.span = span;
+        self.radio = radio;
     }
 
     pub(super) fn gap(&mut self, frames: usize) {
         self.gap = self.frames(frames);
         self.span = Span::default();
+        self.radio = None;
     }
 
     pub(super) fn pull(&mut self, output: &mut [f32]) -> Result<Option<IaxPeerEvent>, DialError> {

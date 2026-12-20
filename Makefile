@@ -38,6 +38,7 @@ CPPFLAGS += -I$(RPTADV_CODEC_INCLUDE)
 
 SONAME_RUSTFLAGS = $(RUSTFLAGS) -C link-arg=-Wl,-soname,$(LIBRARY_BASENAME).so.$(SOVERSION)
 
+.PHONY: python-tests native-smoke coverage-generate coverage-verify
 .PHONY: all quality lint static-analysis docs rustdoc test coverage coverage-ffi-check platform-verify provider-interop-check install install-check package-check debian-package-check release-packages dist clean FORCE
 
 all: $(LIBRARY_VERSIONED) $(LIBRARY_SONAME) $(LIBRARY_LINK)
@@ -63,14 +64,32 @@ $(PC_FILE): $(PC_TEMPLATE) FORCE | build
 	sed -e 's|@PREFIX@|$(PREFIX)|' -e 's|@LIBDIR@|$(LIBDIR)|' \
 		-e 's|@VERSION@|$(PACKAGE_VERSION)|' -e 's|@ABI_VERSION@|$(SOVERSION)|' $< > $@
 
-test: all
-	$(PYTHON) -m unittest discover -s tests -p 'test_*.py'
-	$(CARGO) test --all-targets --locked
-	$(MAKE) $(SMOKE_BINARY)
+# test_install.py runs install-check, including the staged C ABI smoke.
+python-tests: all
+	$(PYTHON) -B -m unittest discover -s tests -p 'test_*.py'
+
+native-smoke: $(SMOKE_BINARY)
 	LD_LIBRARY_PATH="$(CURDIR)/build:$${LD_LIBRARY_PATH}" ./$(SMOKE_BINARY)
 
+test: python-tests
+	$(CARGO) test --all-targets --locked
+	$(MAKE) native-smoke
+
+# A clean local or coverage-only checkout can still measure independently.
+# The shared platform job must fail closed on absent or stale evidence.
 coverage:
+	@if test -e build/coverage || test -n "$(filter shared-quality:local,$(QUALITY_IMAGE) $(RPTADV_QUALITY_IMAGE))"; then \
+		$(MAKE) coverage-verify; \
+	else \
+		$(MAKE) coverage-generate; \
+	fi
+
+coverage-generate:
 	CARGO="$(CARGO)" sh tests/coverage.sh
+
+coverage-verify:
+	test ! -e build/coverage/platform-incomplete
+	CARGO="$(CARGO)" sh tests/coverage.sh verify
 
 coverage-ffi-check:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Iinclude $(CPPFLAGS) $(SMOKE_SOURCE) \
@@ -81,11 +100,28 @@ coverage-ffi-check:
 	$(PYTHON) tests/provider_interop.py $(abspath build/coverage/ffi/abi-header-smoke) \
 		$(abspath build/coverage/ffi/provider-listener-fixture)
 
-platform-verify: test install-check package-check provider-interop-check
+# Only the nested package build skips its duplicate test target. Direct
+# package-check and ordinary Debian builds retain their default test suite.
+platform-verify:
+ifeq ($(DEBIAN_ARCH),amd64)
+	mkdir -p build/coverage
+	rm -f build/coverage/native-evidence.json
+	touch build/coverage/platform-incomplete
+	$(MAKE) python-tests
+	$(MAKE) native-smoke
+	$(MAKE) coverage-generate
+else
+	$(MAKE) test
+endif
+	$(MAKE) provider-interop-check
+	$(MAKE) DEB_BUILD_OPTIONS="$(DEB_BUILD_OPTIONS) nocheck" package-check
+ifeq ($(DEBIAN_ARCH),amd64)
+	rm -f build/coverage/platform-incomplete
+endif
 
 # Independent test provider only; the installed library never loads Asterisk.
 provider-interop-check: $(SMOKE_BINARY) $(LISTENER_FIXTURE)
-	$(PYTHON) tests/provider_interop.py $(abspath $(SMOKE_BINARY)) $(abspath $(LISTENER_FIXTURE))
+	LD_LIBRARY_PATH="$(CURDIR)/build:$${LD_LIBRARY_PATH}" $(PYTHON) tests/provider_interop.py $(abspath $(SMOKE_BINARY)) $(abspath $(LISTENER_FIXTURE))
 
 quality: lint static-analysis docs
 
@@ -135,7 +171,7 @@ install-check: all
 	$(CC) -std=c11 -Wall -Wextra -Werror -I$(STAGE)/usr/include/rptadv_iax2 $(CPPFLAGS) $(SMOKE_SOURCE) \
 		-L$(STAGE)/usr/lib/$(DEBIAN_MULTIARCH) -l$(CRATE) \
 		-Wl,-rpath,$(CURDIR)/$(STAGE)/usr/lib/$(DEBIAN_MULTIARCH) -o $(STAGE)/abi-header-smoke
-	$(STAGE)/abi-header-smoke
+	LD_LIBRARY_PATH="$(CURDIR)/$(STAGE)/usr/lib/$(DEBIAN_MULTIARCH):$${LD_LIBRARY_PATH}" $(STAGE)/abi-header-smoke
 
 package-check:
 	rm -rf build/package-source
@@ -158,7 +194,7 @@ package-check:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Ibuild/package-stage/usr/include/rptadv_iax2 $(CPPFLAGS) $(SMOKE_SOURCE) \
 		-Lbuild/package-stage/usr/lib/$(DEBIAN_MULTIARCH) -l$(CRATE) \
 		-Wl,-rpath,$(CURDIR)/build/package-stage/usr/lib/$(DEBIAN_MULTIARCH) -o build/package-stage/abi-header-smoke
-	build/package-stage/abi-header-smoke
+	LD_LIBRARY_PATH="$(CURDIR)/build/package-stage/usr/lib/$(DEBIAN_MULTIARCH):$${LD_LIBRARY_PATH}" build/package-stage/abi-header-smoke
 	rm -rf build/package-source
 
 debian-package-check: package-check

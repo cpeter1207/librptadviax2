@@ -131,7 +131,12 @@ fn low_rate_receive_keeps_capture_time_and_reports_bounded_gaps() {
     let receipt = Receipt {
         instant: Instant::now(),
     };
-    media.receive_audio(&[0.25, -0.25], Span::new(Some(receipt)));
+    let radio = crate::playout::AcceptedOriginal {
+        position: 12_345,
+        receipt,
+        unkey_serial: 7,
+    };
+    media.receive_audio(&[0.25, -0.25], Span::new(Some(receipt)), Some(radio));
     assert!(media.has_pending_receive());
     assert_eq!(media.pending_receipt(), Some(receipt.instant));
     assert!(matches!(
@@ -139,12 +144,14 @@ fn low_rate_receive_keeps_capture_time_and_reports_bounded_gaps() {
         Err(DialError::InvalidOptions)
     ));
     let mut first = [0.0];
-    let (event, time) = media.pull_receive(&mut first).unwrap().unwrap();
+    let (event, time, observed) = media.pull_receive(&mut first).unwrap().unwrap();
+    assert_eq!(observed, Some(radio));
     assert!(matches!(event, IaxPeerEvent::Audio(1)));
     assert_eq!(first, [0.25]);
     assert_eq!(time.receipt, Some(receipt));
     let mut rest = [0.0; 4];
-    let (event, time) = media.pull_receive(&mut rest).unwrap().unwrap();
+    let (event, time, observed) = media.pull_receive(&mut rest).unwrap().unwrap();
+    assert_eq!(observed, Some(radio));
     assert!(matches!(event, IaxPeerEvent::Audio(3)));
     assert_eq!(&rest[..3], &[0.25, -0.25, -0.25]);
     assert_eq!(time.receipt, Some(receipt));
@@ -153,12 +160,13 @@ fn low_rate_receive_keeps_capture_time_and_reports_bounded_gaps() {
     media.receive_gap(90);
     assert!(media.has_pending_receive());
     for count in [160, 20] {
-        let (event, time) = media.pull_receive(&mut []).unwrap().unwrap();
+        let (event, time, observed) = media.pull_receive(&mut []).unwrap().unwrap();
+        assert!(observed.is_none());
         assert!(matches!(event, IaxPeerEvent::Gap(frames) if frames == count));
         assert!(time.receipt.is_none());
     }
     assert!(media.pull_receive(&mut []).unwrap().is_none());
-    media.receive_audio(&[1.0], Span::new(Some(receipt)));
+    media.receive_audio(&[1.0], Span::new(Some(receipt)), Some(radio));
     media.reset_receive();
     assert!(media.pending_receipt().is_none());
     assert!(media.pull_receive(&mut []).unwrap().is_none());

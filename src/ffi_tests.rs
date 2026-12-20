@@ -770,11 +770,15 @@ pub(crate) unsafe fn optional_ordinary_jitter_setter(
         offset_of!(AsyncDescriptor, peer_set_ordinary_jitter),
         legacy_end
     );
+    let ordinary_end = legacy_end + size_of::<Option<SetOrdinaryJitter>>();
+    assert_eq!(ordinary_end, 128);
     assert_eq!(
-        size_of::<AsyncDescriptor>(),
-        legacy_end + size_of::<Option<SetOrdinaryJitter>>()
+        offset_of!(AsyncDescriptor, peer_radio_ingress),
+        ordinary_end
     );
-    if (size as usize) < legacy_end + size_of::<Option<SetOrdinaryJitter>>() {
+    assert_eq!(offset_of!(AsyncDescriptor, peer_radio_rendered), 136);
+    assert_eq!(size_of::<AsyncDescriptor>(), 144);
+    if (size as usize) < ordinary_end {
         return None;
     }
     unsafe {
@@ -782,6 +786,25 @@ pub(crate) unsafe fn optional_ordinary_jitter_setter(
             .add(legacy_end)
             .cast::<Option<SetOrdinaryJitter>>()
             .read_unaligned()
+    }
+}
+
+#[test]
+fn ordinary_jitter_setter_remains_available_with_the_released_descriptor_prefix() {
+    use crate::async_ffi::rptadv_iax2_async_descriptor_v1;
+
+    // Give the old caller exactly its advertised storage, with no radio slots.
+    let mut prefix = [0_u64; 16];
+    let old = prefix.as_mut_ptr().cast::<u8>();
+    let api = unsafe { &*rptadv_iax2_async_descriptor_v1() };
+    assert_eq!(api.struct_size, 144);
+    unsafe {
+        ptr::copy_nonoverlapping(ptr::from_ref(api).cast::<u8>(), old, 128);
+        old.cast::<u32>().write(128);
+        let set = optional_ordinary_jitter_setter(old.cast()).unwrap();
+        assert!(std::ptr::fn_addr_eq(set, api.peer_set_ordinary_jitter));
+        old.cast::<u32>().write(120);
+        assert!(optional_ordinary_jitter_setter(old.cast()).is_none());
     }
 }
 

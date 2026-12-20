@@ -168,6 +168,8 @@ pub struct IaxPeer {
     service: service::State,
     direct_pcm: PacketPcm,
     incoming_receipt: Option<crate::source_time::Receipt>,
+    explicit_unkey_serial: u64,
+    explicit_key_unkey_serial: Option<u64>,
     timed: timed::State,
     egress: egress::State,
     answered: bool,
@@ -452,6 +454,27 @@ impl IaxPeer {
         self.product_deadline = Some(deadline);
         Ok(())
     }
+    pub(crate) fn radio_ingress(
+        &self,
+    ) -> (u64, Option<u64>, Option<crate::playout::AcceptedOriginal>) {
+        (
+            self.explicit_unkey_serial,
+            self.explicit_key_unkey_serial,
+            self.playout.as_ref().and_then(Playout::accepted_original),
+        )
+    }
+
+    pub(crate) fn observe_radio_rendered(
+        &mut self,
+    ) -> Result<Option<crate::playout::RenderedOriginal>, DialError> {
+        if self.timed.enabled || self.provider_ownership.is_some() {
+            return Err(DialError::InvalidOptions);
+        }
+        let playout = self.playout.as_mut().ok_or(DialError::InvalidOptions)?;
+        playout.enable_radio_rendered();
+        Ok(playout.radio_rendered())
+    }
+
     /// Read only on the exclusive callback owner or after it is quiesced.
     /// Requires composed jitter and queue-backed ingress; never call from audio.
     pub fn observe(&self) -> Result<IaxPeerObservation, DialError> {
@@ -639,6 +662,8 @@ impl IaxPeer {
             service: service::State::default(),
             direct_pcm: PacketPcm::default(),
             incoming_receipt: None,
+            explicit_unkey_serial: 0,
+            explicit_key_unkey_serial: None,
             timed: timed::State::default(),
             egress: egress::State::default(),
             answered: true,
@@ -984,6 +1009,9 @@ impl IaxPeer {
         pcm: &mut [f32],
         text: &mut [u8],
     ) -> Result<IaxPeerEvent, DialError> {
+        if let Some(playout) = &mut self.playout {
+            playout.clear_radio_rendered();
+        }
         self.ensure_provider_live()?;
         if self.service.active {
             return self.poll_private_source(pcm, text);
@@ -1066,27 +1094,38 @@ impl IaxPeer {
         {
             return self.poll_wire_event(pcm, text);
         }
-        if let Some((event, span)) = self
+        if let Some((event, span, radio)) = self
             .linear_pcm
             .as_mut()
             .expect("low-rate bridge")
             .pull_receive(pcm)?
         {
             self.timed.last_span = span;
+            if let Some(playout) = &mut self.playout {
+                playout.set_bridged_rendered(event, radio);
+            }
             return Ok(event);
         }
         let mut wire = [0.0; 480];
         let event = self.poll_wire_event(&mut wire, text)?;
+        let radio = self
+            .playout
+            .as_ref()
+            .and_then(Playout::radio_rendered)
+            .map(|rendered| rendered.packet);
         let media = self.linear_pcm.as_mut().expect("low-rate bridge");
         match event {
             IaxPeerEvent::Audio(count) => {
-                media.receive_audio(&wire[..count], self.timed.last_span.clone())
+                media.receive_audio(&wire[..count], self.timed.last_span.clone(), radio)
             }
             IaxPeerEvent::Gap(count) => media.receive_gap(count),
             _ => return Ok(event),
         }
-        let (event, span) = media.pull_receive(pcm)?.expect("bridged wire event");
+        let (event, span, radio) = media.pull_receive(pcm)?.expect("bridged wire event");
         self.timed.last_span = span;
+        if let Some(playout) = &mut self.playout {
+            playout.set_bridged_rendered(event, radio);
+        }
         Ok(event)
     }
 
@@ -1260,10 +1299,18 @@ impl IaxPeer {
                         return Ok(ReceivedEvent::Event(IaxPeerEvent::Digit(digit)));
                     }
                     LinkedCallResponse::RadioKey { acknowledgement } => {
+                        self.explicit_key_unkey_serial = Some(self.explicit_unkey_serial);
                         self.send_reply(acknowledgement)?;
                         return Ok(ReceivedEvent::RadioKey(frame.header.timestamp));
                     }
                     LinkedCallResponse::RadioUnkey { acknowledgement } => {
+                        // This branch is only returned for a newly consumed,
+                        // linked control frame, not an ACK-only retransmission.
+                        self.explicit_unkey_serial = self
+                            .explicit_unkey_serial
+                            .checked_add(1)
+                            .ok_or(DialError::InvalidOptions)?;
+                        self.explicit_key_unkey_serial = None;
                         self.send_reply(acknowledgement)?;
                         return Ok(ReceivedEvent::RadioUnkey);
                     }
@@ -1314,6 +1361,8 @@ impl IaxPeer {
             offset: (bytes.len() - payload.len()) as u16,
             length: payload.len() as u16,
             mini,
+            unkey_serial: self.explicit_unkey_serial,
+            keyed_at_admission: self.explicit_key_unkey_serial == Some(self.explicit_unkey_serial),
         }))
     }
 
@@ -1329,6 +1378,8 @@ impl IaxPeer {
             offset,
             length,
             mini,
+            unkey_serial,
+            keyed_at_admission,
         } = voice;
         let payload = &bytes[usize::from(offset)..usize::from(offset) + usize::from(length)];
         // Header-only voice marks idle media. Full-frame sequence/ACK handling
@@ -1353,7 +1404,7 @@ impl IaxPeer {
         }
         self.timed.last_span = crate::source_time::Span::new(self.incoming_receipt);
         if let Some(playout) = &mut self.playout {
-            playout.put_received(
+            playout.put_received_observed(
                 position,
                 arrived_at,
                 payload,
@@ -1362,6 +1413,8 @@ impl IaxPeer {
                     .enabled
                     .then_some(self.incoming_receipt)
                     .flatten(),
+                self.incoming_receipt
+                    .map(|receipt| (receipt, unkey_serial, keyed_at_admission)),
             )?;
             return Ok(IaxPeerEvent::None);
         }
@@ -1860,6 +1913,8 @@ pub(crate) fn dial_new_transport(
                     service: service::State::default(),
                     direct_pcm: PacketPcm::default(),
                     incoming_receipt: None,
+                    explicit_unkey_serial: 0,
+                    explicit_key_unkey_serial: None,
                     timed: timed::State::default(),
                     egress: egress::State::default(),
                     answered: false,
