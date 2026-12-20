@@ -284,6 +284,8 @@ fn interop_future_radio_control_requests_retransmission_and_preserves_event_orde
         (3, 13, false, IaxPeerEvent::None, IaxCommand::Vnak, 2),
         (2, 12, false, IaxPeerEvent::RadioKey, IaxCommand::Ack, 3),
         (3, 13, true, IaxPeerEvent::RadioUnkey, IaxCommand::Ack, 4),
+        (3, 13, true, IaxPeerEvent::None, IaxCommand::Ack, 4),
+        (4, 12, false, IaxPeerEvent::RadioKey, IaxCommand::Ack, 5),
     ] {
         let mut control = frame(REMOTE_CALL, LOCAL_CALL, sequence, 1, IaxCommand::Ack, &[]);
         control[10] = 4;
@@ -302,15 +304,294 @@ fn interop_future_radio_control_requests_retransmission_and_preserves_event_orde
             assert_eq!(response.header.outgoing_sequence, 2);
             assert!(!response.header.retransmission);
         }
+        assert_eq!(
+            peer.radio_ingress(),
+            (
+                u64::from(next_sequence >= 4),
+                (expected == IaxPeerEvent::RadioKey).then_some(u64::from(next_sequence == 5)),
+                None,
+            )
+        );
     }
     peer.send_text(b"still linked").unwrap();
     let (length, _) = server.recv_from(&mut bytes).unwrap();
     let sent = parse_full_frame_packet(&bytes[..length]).unwrap();
     assert_eq!(
         (sent.header.outgoing_sequence, sent.header.incoming_sequence),
-        (1, 4)
+        (1, 5)
     );
     assert_eq!(sent.payload, b"still linked");
+}
+
+fn queue_ordinary_voice(
+    fixture: &crate::jitter::fixture::Fixture,
+    peer: &mut crate::client::IaxPeer,
+    server: &UdpSocket,
+    client: std::net::SocketAddr,
+) -> u64 {
+    let mut output = [0.0; 160];
+    let mut text = [0; 16];
+    let mut voice = [0x80; 164];
+    voice[..2].copy_from_slice(&REMOTE_CALL.to_be_bytes());
+    voice[2..4].copy_from_slice(&1000u16.to_be_bytes());
+    let position = (1_u64 << 32) + 1000;
+    fixture.packet(10_000_000_000, position * 8, &voice[4..], 0);
+    server.send_to(&voice, client).unwrap();
+    for _ in 0..100 {
+        assert_eq!(
+            peer.poll_event(&mut output, &mut text).unwrap(),
+            IaxPeerEvent::None
+        );
+        if !fixture.puts().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(fixture.puts().len(), 1);
+    position
+}
+
+#[test]
+fn accepted_explicit_unkey_is_visible_before_legacy_jitter_drain_notification() {
+    use crate::jitter::fixture::Fixture;
+
+    let fixture = Fixture::new();
+    let (mut peer, server) = interop_peer(false);
+    unsafe { peer.configure_jitter(fixture.descriptor()) }.unwrap();
+    let client = std::net::SocketAddr::from(([127, 0, 0, 1], peer.local_addr().unwrap().port()));
+    let mut output = [0.0; 160];
+    let mut text = [0; 16];
+    assert!(peer.observe_radio_rendered().unwrap().is_none());
+    let position = queue_ordinary_voice(&fixture, &mut peer, &server, client);
+    let (serial, key, original) = peer.radio_ingress();
+    assert_eq!((serial, key), (0, None));
+    let original = original.unwrap();
+    assert_eq!((original.position, original.unkey_serial), (position, 0));
+
+    let mut unkey = frame(REMOTE_CALL, LOCAL_CALL, 2, 1, IaxCommand::Ack, &[]);
+    unkey[10] = 4;
+    unkey[11] = 13;
+    server.send_to(&unkey, client).unwrap();
+    for _ in 0..100 {
+        assert_eq!(
+            peer.poll_event(&mut output, &mut text).unwrap(),
+            IaxPeerEvent::None,
+            "generic unkey is still delayed by the native playout tail"
+        );
+        if peer.radio_ingress().0 == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(peer.radio_ingress().0, 1);
+    assert_eq!(peer.radio_ingress(), (1, None, Some(original)));
+    fixture.release_next();
+    assert_eq!(
+        peer.poll_event(&mut output, &mut text).unwrap(),
+        IaxPeerEvent::Audio(160)
+    );
+    // A real packet without an accepted KEY remains ordinary audio only.
+    assert!(peer.observe_radio_rendered().unwrap().is_none());
+    assert_eq!(
+        peer.poll_event(&mut output, &mut text).unwrap(),
+        IaxPeerEvent::RadioUnkey
+    );
+    assert_eq!(
+        peer.radio_ingress().0,
+        1,
+        "drain completion is not a new edge"
+    );
+}
+
+fn ingress_record() -> crate::async_ffi::RadioIngressObservation {
+    crate::async_ffi::RadioIngressObservation {
+        struct_size: 40,
+        abi_version: 1,
+        explicit_unkey_serial: u64::MAX,
+        voice_position: 0,
+        voice_age_ns: u64::MAX,
+        voice_unkey_serial: u64::MAX,
+        key_unkey_serial: u64::MAX,
+    }
+}
+
+fn rendered_record() -> crate::async_ffi::RadioRenderedObservation {
+    use crate::async_ffi::RadioRenderedObservation;
+
+    RadioRenderedObservation {
+        struct_size: size_of::<RadioRenderedObservation>() as u32,
+        abi_version: 1,
+        position: 0,
+        age_ns: 0,
+        unkey_serial: 0,
+        frames: 1,
+    }
+}
+
+pub(crate) fn assert_radio_rendering_unavailable(peer: &mut crate::client::IaxPeer) {
+    let api = unsafe { &*crate::async_ffi::rptadv_iax2_async_descriptor_v1() };
+    let mut output = rendered_record();
+    assert_eq!(
+        unsafe { (api.peer_radio_rendered)(ptr::from_mut(peer).cast(), &mut output) },
+        -1
+    );
+    assert_eq!((output.frames, output.age_ns), (1, 0));
+}
+
+#[test]
+fn ordinary_radio_slots_reject_ineligible_owners_and_preserve_caller_storage() {
+    use crate::async_ffi::{RadioIngressObservation, rptadv_iax2_async_descriptor_v1};
+
+    let (mut peer, _server) = interop_peer(false);
+    assert_radio_rendering_unavailable(&mut peer);
+    let fixture = crate::jitter::fixture::Fixture::new();
+    unsafe { peer.configure_jitter(fixture.descriptor()) }.unwrap();
+    let api = unsafe { &*rptadv_iax2_async_descriptor_v1() };
+    let owner = ptr::from_mut(&mut peer).cast();
+    let mut ingress = ingress_record();
+    let mut rendered = rendered_record();
+    // Keep both actual allocations live and full-sized even for a short advertised record.
+    assert_eq!(
+        unsafe { (api.peer_radio_ingress)(owner, ptr::null_mut()) },
+        -1
+    );
+    assert_eq!(
+        unsafe { (api.peer_radio_rendered)(owner, ptr::null_mut()) },
+        -1
+    );
+    for (handle, size, version) in [(owner, 39, 1), (owner, 40, 2), (ptr::null_mut(), 40, 1)] {
+        ingress.struct_size = size;
+        ingress.abi_version = version;
+        rendered.struct_size = size;
+        rendered.abi_version = version;
+        assert_eq!(
+            unsafe { (api.peer_radio_ingress)(handle, &mut ingress) },
+            -1
+        );
+        assert_eq!(
+            unsafe { (api.peer_radio_rendered)(handle, &mut rendered) },
+            -1
+        );
+        assert_eq!(ingress.explicit_unkey_serial, u64::MAX);
+        assert_eq!((rendered.frames, rendered.age_ns), (1, 0));
+    }
+    ingress = ingress_record();
+    ingress.struct_size = size_of::<RadioIngressObservation>() as u32;
+    ingress.key_unkey_serial = 0;
+    assert_eq!(unsafe { (api.peer_radio_ingress)(owner, &mut ingress) }, 0);
+    assert_eq!(ingress.explicit_unkey_serial, 0);
+    assert_eq!(ingress.key_unkey_serial, u64::MAX);
+    assert_eq!(ingress.voice_age_ns, u64::MAX);
+    assert_eq!((ingress.voice_position, ingress.voice_unkey_serial), (0, 0));
+
+    let clock = crate::client::SourceTimeInput {
+        host_clock_epoch: 7,
+        reference_now_ns: 5_000_000_000,
+        acknowledged_media_epoch: 1,
+    };
+    let first = peer
+        .poll_timed(&mut [0.; 160], &mut [0; 16], clock)
+        .unwrap();
+    assert_eq!(first.event, IaxPeerEvent::None);
+    assert_radio_rendering_unavailable(&mut peer);
+    let next = peer
+        .poll_timed(&mut [0.; 160], &mut [0; 16], clock)
+        .unwrap();
+    assert_eq!(next, first);
+}
+
+#[test]
+fn ordinary_radio_descriptor_correlates_ingress_with_the_rendered_packet() {
+    use crate::async_ffi::{
+        RadioIngressObservation, RadioRenderedObservation, rptadv_iax2_async_descriptor_v1,
+    };
+    use crate::jitter::fixture::Fixture;
+
+    let fixture = Fixture::new();
+    let (mut peer, server) = interop_peer(false);
+    unsafe { peer.configure_jitter(fixture.descriptor()) }.unwrap();
+    let api = unsafe { &*rptadv_iax2_async_descriptor_v1() };
+    let mut rendered = rendered_record();
+    // Opt in before receiving voice. Only this owner polls and reads the peer.
+    let read_rendered = |peer: &mut crate::client::IaxPeer,
+                         output: &mut RadioRenderedObservation| {
+        assert_eq!(
+            unsafe { (api.peer_radio_rendered)(ptr::from_mut(peer).cast(), output) },
+            0
+        );
+    };
+    read_rendered(&mut peer, &mut rendered);
+    assert_eq!((rendered.frames, rendered.age_ns), (0, u64::MAX));
+
+    let client = std::net::SocketAddr::from(([127, 0, 0, 1], peer.local_addr().unwrap().port()));
+    let mut pcm = [0.0; 160];
+    let mut text = [0; 16];
+    let mut key = frame(REMOTE_CALL, LOCAL_CALL, 2, 1, IaxCommand::Ack, &[]);
+    key[10] = 4;
+    key[11] = 12;
+    server.send_to(&key, client).unwrap();
+    let mut keyed = false;
+    for _ in 0..100 {
+        match peer.poll_event(&mut pcm, &mut text).unwrap() {
+            IaxPeerEvent::RadioKey => {
+                keyed = true;
+                break;
+            }
+            IaxPeerEvent::None => thread::sleep(Duration::from_millis(1)),
+            other => panic!("unexpected event before key {other:?}"),
+        }
+    }
+    assert!(keyed);
+
+    let position = queue_ordinary_voice(&fixture, &mut peer, &server, client);
+    let mut ingress = ingress_record();
+    let read_ingress = |peer: &mut crate::client::IaxPeer, output: &mut RadioIngressObservation| {
+        assert_eq!(
+            unsafe { (api.peer_radio_ingress)(ptr::from_mut(peer).cast(), output) },
+            0
+        );
+    };
+    read_ingress(&mut peer, &mut ingress);
+    assert_eq!(ingress.struct_size, 40);
+    assert_eq!(
+        ingress.key_unkey_serial,
+        u64::MAX,
+        "prefix caller owns the suffix"
+    );
+    assert_eq!(ingress.voice_position, position);
+    ingress.struct_size = size_of::<RadioIngressObservation>() as u32;
+    read_ingress(&mut peer, &mut ingress);
+    assert_eq!(ingress.struct_size, 48);
+    assert_eq!(ingress.voice_position, position);
+    assert_ne!(ingress.voice_age_ns, u64::MAX);
+    assert_eq!(ingress.explicit_unkey_serial, 0);
+    assert_eq!(ingress.key_unkey_serial, 0);
+    assert_eq!(ingress.voice_unkey_serial, 0);
+    read_rendered(&mut peer, &mut rendered);
+    assert_eq!(
+        rendered.frames, 0,
+        "queued voice has not reached the decoder"
+    );
+
+    fixture.release_next();
+    assert_eq!(
+        peer.poll_event(&mut pcm, &mut text).unwrap(),
+        IaxPeerEvent::Audio(160)
+    );
+    read_rendered(&mut peer, &mut rendered);
+    assert_eq!(rendered.frames, 160);
+    assert_eq!(rendered.position, ingress.voice_position);
+    assert_eq!(rendered.unkey_serial, ingress.voice_unkey_serial);
+    assert_ne!(rendered.age_ns, u64::MAX);
+    assert!(rendered.age_ns >= ingress.voice_age_ns);
+
+    assert_eq!(
+        peer.poll_event(&mut pcm, &mut text).unwrap(),
+        IaxPeerEvent::None
+    );
+    read_rendered(&mut peer, &mut rendered);
+    assert_eq!((rendered.frames, rendered.age_ns), (0, u64::MAX));
+    assert_eq!((rendered.position, rendered.unkey_serial), (0, 0));
 }
 
 #[test]

@@ -380,16 +380,50 @@ The codec first supplies its own supported concealment. Only the remaining gap
 is sent to the shared ring for fallback concealment. Codec-recovered samples
 are not concealed again. Unconfigured synchronous peers do not emit this event.
 
+## Ordinary radio observations
+
+The optional async descriptor adds two functions in `0.1.0~alpha17`.
+Its version remains 1. Check the returned table size through the end of
+each slot and check the function pointer before use. A shorter table
+can still supply its existing operations, including ordinary jitter control.
+A client that requires both radio observations must decline that mode if
+either operation is unavailable.
+
+Use the exclusive peer owner and initialize each output's `struct_size`
+and `abi_version` (1). The functions return zero on success and a negative
+status on failure. Never call them from the station audio callback.
+
+- `peer_radio_ingress` reports explicit unkeys on receipt, before a delayed
+  playout notification. It also reports the position, receipt age and unkey
+  serial of the latest advancing original voice packet. Supply 48 bytes for
+  the optional key serial. A 40-byte record contains only the voice and
+  unkey fields. An absent key serial or unavailable age is `UINT64_MAX`.
+- Call `peer_radio_rendered` after configuring ordinary jitter and before
+  polling to enable packet tracking. Read it again directly after an
+  ordinary poll to identify the original packet that supplied the decoded
+  samples. A zero frame count means the poll has no qualifying packet.
+  Private timed and provider-owned peers cannot opt into this operation.
+
+Use the position and unkey serial to correlate the decoded samples with
+the accepted packet. An ingress observation alone grants no authority to
+key a transmitter. Concealment and replay cannot refresh the voice clock.
+
 ## Local checks
 
+Use the pinned Debian 13 quality image. On native AMD64, run the following
+targets in order in the same checkout. Keep the coverage report and its
+input record together until verification and review are complete.
+
 ```sh
-cargo fmt --check
-cargo test --all-targets --locked
-cargo clippy --all-targets -- -D warnings
-RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
+make quality
+make platform-verify
 make coverage
-make provider-interop-check
 ```
+
+The AMD64 platform check runs the instrumented Rust suite once. The final
+command verifies its report and rejects stale inputs. The ARM64 platform
+check uses the native suite. Both architectures check the staged install,
+the Debian packages and the independent loopback provider.
 
 The explicit platform gate `provider-interop-check` uses the quality image's
 Asterisk as a loopback-only independent provider. The C smoke consumer uses the

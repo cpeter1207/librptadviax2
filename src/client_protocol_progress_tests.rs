@@ -775,7 +775,7 @@ fn ordinary_jitter_policy_sets_first_native_deadline_and_preserves_live_media() 
     use crate::ffi::tests::{establish_profile, optional_ordinary_jitter_setter};
     use std::{ffi::c_void, ptr};
 
-    let library = unsafe { libloading::Library::new("librptadv_jitter_adapter.so.1") }.unwrap();
+    let library = installed_jitter();
     let descriptor = unsafe {
         library.get::<unsafe extern "C" fn() -> *const c_void>(
             b"rptadv_jitter_adapter_descriptor_v1\0",
@@ -995,6 +995,87 @@ fn radio(sequence: u8, subclass: u8) -> Vec<u8> {
         &[],
     )
     .unwrap()
+}
+
+#[test]
+fn low_rate_radio_polls_keep_the_keyed_packet_across_host_slices() {
+    for composed in [false, true] {
+        let remote = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut peer = linked_peer(remote.local_addr().unwrap());
+        peer.compose_linear(&linear_catalog(), 4000).unwrap();
+        let local = SocketAddr::from(([127, 0, 0, 1], peer.local_addr().unwrap().port()));
+        let fixture = crate::jitter::fixture::Fixture::new();
+        if composed {
+            unsafe { peer.configure_jitter(fixture.descriptor()) }.unwrap();
+            assert!(peer.observe_radio_rendered().unwrap().is_none());
+        }
+
+        // A real release followed by KEY makes a missing stamp distinguishable from serial 1.
+        let mut pcm = [0.; 80];
+        for (sequence, subclass, expected) in [
+            (1, 13, IaxPeerEvent::RadioUnkey),
+            (2, 12, IaxPeerEvent::RadioKey),
+        ] {
+            remote.send_to(&radio(sequence, subclass), local).unwrap();
+            assert_eq!(peer.poll_event(&mut pcm, &mut []).unwrap(), expected);
+        }
+        assert_eq!(peer.radio_ingress(), (1, Some(1), None));
+
+        // The ordinary 4 kHz PCM encoder maps 80 host frames to 40 wire samples.
+        let mut encoded = [0; 960];
+        let packet = peer
+            .prepare_audio(&[0.25; 80], &mut encoded, false)
+            .unwrap();
+        assert_eq!(packet.encoded_bytes, 80);
+        let mut payload = 400_u32.to_be_bytes().to_vec();
+        payload.extend_from_slice(&encoded[..packet.encoded_bytes as usize]);
+        let voice = crate::protocol::serialize_mini_frame(
+            &crate::protocol::MiniFrameHeader {
+                source_call_number: 5678,
+                timestamp: 100,
+            },
+            &payload,
+        )
+        .unwrap();
+        remote.send_to(&voice, local).unwrap();
+        if composed {
+            assert_eq!(
+                peer.poll_event(&mut pcm, &mut []).unwrap(),
+                IaxPeerEvent::None
+            );
+            let puts = fixture.puts();
+            assert_eq!(puts.len(), 1);
+            let (timestamp, span, _, bytes) = &puts[0];
+            assert_eq!((*timestamp, *span), ((1_u64 << 32) + 400, 40));
+            fixture.packet(0, *timestamp, bytes, 0);
+            fixture.last_packet_span(*span);
+        }
+        let original = peer.radio_ingress().2;
+        // Split within a repeated sample to exercise retained bridge output.
+        for frames in [31, 49] {
+            assert_eq!(
+                peer.poll_event(&mut pcm[..frames], &mut []).unwrap(),
+                IaxPeerEvent::Audio(frames)
+            );
+            assert!(pcm[..frames].iter().any(|sample| *sample != 0.0));
+            if composed {
+                let rendered = peer.observe_radio_rendered().unwrap().unwrap();
+                assert_eq!(Some(rendered.packet), original);
+                assert_eq!(rendered.packet.position, (1_u64 << 32) + 400);
+                assert_eq!(rendered.packet.unkey_serial, 1);
+                assert_eq!(rendered.frames, frames);
+            }
+        }
+        remote.send_to(&radio(3, 13), local).unwrap();
+        assert_eq!(
+            peer.poll_event(&mut pcm, &mut []).unwrap(),
+            IaxPeerEvent::RadioUnkey
+        );
+        assert_eq!(peer.radio_ingress(), (2, None, original));
+        if composed {
+            assert!(peer.observe_radio_rendered().unwrap().is_none());
+        }
+    }
 }
 
 #[test]

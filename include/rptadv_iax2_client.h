@@ -45,6 +45,27 @@ struct rptadv_iax2_peer_observation_v1 {
     uint32_t egress_reply_pending; /**< Current bounded best-effort reply queue occupancy. */
 };
 
+/** Observation-only ingress candidates for the same exclusive IAX peer owner. */
+struct rptadv_iax2_radio_ingress_v1 {
+    uint32_t struct_size; /**< Caller-supplied writable size, at least 40. */
+    uint32_t abi_version; /**< One. */
+    uint64_t explicit_unkey_serial; /**< Newly consumed linked explicit radio unkeys. */
+    uint64_t voice_position; /**< Strictly advancing original position in native units. */
+    uint64_t voice_age_ns; /**< Original kernel receipt age; UINT64_MAX if unavailable. */
+    uint64_t voice_unkey_serial; /**< Explicit-unkey serial current at voice admission. */
+    uint64_t key_unkey_serial; /**< Optional: accepted KEY serial, or UINT64_MAX if absent. */
+};
+
+/** Exactly one ordinary poll's real selected packet, not latest ingress. */
+struct rptadv_iax2_radio_rendered_v1 {
+    uint32_t struct_size; /**< Caller-supplied writable size, at least 40. */
+    uint32_t abi_version; /**< One. */
+    uint64_t position; /**< Immutable original source packet position in native units. */
+    uint64_t age_ns; /**< Genuine original kernel age, UINT64_MAX if unavailable. */
+    uint64_t unkey_serial; /**< Explicit release serial when the packet was admitted. */
+    uint64_t frames; /**< Matching decoded count, zero if unqualified. */
+};
+
 /** Optional readiness executor, versioned independently of client/server ABI 2.
  * One runtime serves all peers. Audio callbacks never call this interface.
  * Stop is nonblocking; detach/destroy run off executor and wait for quiescence.
@@ -128,6 +149,15 @@ struct rptadv_iax2_async_descriptor_v1 {
      * uses the new initial delay at the next genuine priming. */
     int32_t (*peer_set_ordinary_jitter)(void *peer, uint32_t minimum_ms,
                                         uint32_t initial_ms, uint32_t maximum_ms);
+    /** Optional append-only owner slot. Check physical size and pointer first.
+     * Candidates are not key authority; preserve the peer's negotiated policy.
+     * Must not race with peer poll or be called from a station audio callback. */
+    int32_t (*peer_radio_ingress)(void *peer, struct rptadv_iax2_radio_ingress_v1 *output);
+    /** Optional owner slot; check physical table size and pointer first.
+     * First call opts in on a configured ordinary peer before polling. Further
+     * calls borrow the real tag of the preceding exclusive ordinary poll only.
+     * Does not alter the old poll, timed API, or generic audio release. */
+    int32_t (*peer_radio_rendered)(void *peer, struct rptadv_iax2_radio_rendered_v1 *output);
 };
 
 /** Obtain optional async ABI 1; existing synchronous clients need not use it. */

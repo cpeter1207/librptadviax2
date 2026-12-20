@@ -35,6 +35,8 @@ pub(super) struct VoiceInput {
     pub offset: u16,
     pub length: u16,
     pub mini: bool,
+    pub unkey_serial: u64,
+    pub keyed_at_admission: bool,
 }
 
 pub(super) struct DeferredVoice {

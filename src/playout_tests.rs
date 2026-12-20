@@ -11,6 +11,12 @@ fn accepted_original_receipts_have_a_separate_bounded_metadata_budget() {
         unsafe { Jitter::new(fixture.descriptor()) }.unwrap(),
         origin,
     );
+    let ordinary = Fixture::new();
+    let mut radio = Playout::new(
+        unsafe { Jitter::new(ordinary.descriptor()) }.unwrap(),
+        origin,
+    );
+    radio.enable_radio_rendered();
     // A backend may discard older packets internally. Its valid Accepted status
     // cannot grow the caller's provenance map beyond its own64-record budget.
     for index in 0..65 {
@@ -20,6 +26,20 @@ fn accepted_original_receipts_have_a_separate_bounded_metadata_budget() {
         let mut payload = [0; 160];
         let (_, _, receipt) = clock.receive(&receiver, &mut payload).unwrap();
         let receipt = receipt.unwrap();
+        // The same real admission can lose its optional tag without losing ordinary PCM.
+        radio
+            .put_received_observed(
+                MediaPosition::Iax {
+                    timestamp: index * 20,
+                    mini: false,
+                },
+                receipt.instant,
+                &payload,
+                None,
+                None,
+                Some((receipt, 0, true)),
+            )
+            .unwrap();
         let result = playout.put_received(
             MediaPosition::Iax {
                 timestamp: index * 20,
@@ -38,6 +58,211 @@ fn accepted_original_receipts_have_a_separate_bounded_metadata_budget() {
     }
     assert_eq!(playout.anchors.len(), 64);
     assert_eq!(fixture.puts().len(), 65);
+
+    assert_eq!(radio.anchors.len(), 64);
+    assert_eq!(ordinary.puts().len(), 65);
+    let (timestamp, span, _, bytes) = ordinary.puts().pop().unwrap();
+    assert_eq!(radio.accepted_original().unwrap().position * 8, timestamp);
+    ordinary.packet(0, timestamp, &bytes, 0);
+    assert_eq!(
+        radio.poll(Instant::now(), &mut [0.; 160]).unwrap(),
+        IaxPeerEvent::Audio(span as usize)
+    );
+    assert!(radio.radio_rendered().is_none());
+}
+
+#[test]
+fn watchdog_observes_only_advancing_native_accepted_original_voice() {
+    let fixture = Fixture::new();
+    let origin = Instant::now();
+    let mut playout = Playout::new(
+        unsafe { Jitter::new(fixture.descriptor()) }.unwrap(),
+        origin,
+    );
+    let ingest = |playout: &mut Playout, timestamp, millis, original: bool, serial| {
+        let at = origin + Duration::from_millis(millis);
+        playout
+            .put_received_observed(
+                MediaPosition::Iax {
+                    timestamp,
+                    mini: false,
+                },
+                at,
+                &[0x80; 160],
+                None,
+                None,
+                original.then_some((Receipt { instant: at }, serial, true)),
+            )
+            .unwrap();
+    };
+
+    // Native reception without trusted timing may move the frontier, not liveness.
+    ingest(&mut playout, 1000, 0, false, 0);
+    assert!(playout.accepted_original().is_none());
+    ingest(&mut playout, 1000, 1, true, 0);
+    assert!(playout.accepted_original().is_none());
+    ingest(&mut playout, 1020, 20, true, 0);
+    let first = playout.accepted_original().unwrap();
+    assert_eq!(first.position, 0x1_0000_0000 + 1020);
+    assert_eq!(first.receipt.instant, origin + Duration::from_millis(20));
+    assert_eq!(first.unkey_serial, 0);
+    for status in [1, 2, 3] {
+        fixture.admission(status);
+        ingest(&mut playout, 1040, 40, true, 0);
+        assert_eq!(playout.accepted_original(), Some(first));
+    }
+
+    // Native jitter can accept a replay after reset; the ingress frontier survives.
+    playout.clear().unwrap();
+    fixture.admission(0);
+    ingest(&mut playout, 1020, 50, true, 1);
+    assert_eq!(playout.accepted_original(), Some(first));
+    ingest(&mut playout, 1040, 60, true, 1);
+    let next = playout.accepted_original().unwrap();
+    assert_eq!(next.position, 0x1_0000_0000 + 1040);
+    assert_eq!(next.receipt.instant, origin + Duration::from_millis(60));
+    assert_eq!(next.unkey_serial, 1);
+    assert!(playout.anchors.is_empty(), "no playout provenance changes");
+}
+
+#[test]
+fn real_rendered_radio_packet_retains_origin_across_partial_pcm_and_excludes_plc() {
+    let fixture = Fixture::new();
+    let origin = Instant::now();
+    let mut codec = provider_decoder("g711", crate::codec::providers::ProfileId::G711Mu);
+    let mut playout = Playout::new(
+        unsafe { Jitter::new(fixture.descriptor()) }.unwrap(),
+        origin,
+    );
+    playout.enable_radio_rendered();
+    let put = |playout: &mut Playout, timestamp, millis, decoder: &Decoder| {
+        let at = origin + Duration::from_millis(millis);
+        playout
+            .put_received_observed(
+                MediaPosition::Iax {
+                    timestamp,
+                    mini: false,
+                },
+                at,
+                &[0x80; 160],
+                Some(decoder),
+                None,
+                Some((Receipt { instant: at }, 0, true)),
+            )
+            .unwrap();
+    };
+    put(&mut playout, 1000, 0, &codec.decoder);
+    let normalized = (0x1_0000_0000 + 1000) * 8;
+    fixture.packet(0, normalized, &[0x80; 160], 0);
+    assert_eq!(
+        playout
+            .poll_with_codec(origin, &mut [0.0; 80], Some(&mut codec.decoder))
+            .unwrap(),
+        IaxPeerEvent::Audio(80)
+    );
+    let original = playout.radio_rendered().unwrap();
+    assert_eq!(original.packet.position, 0x1_0000_0000 + 1000);
+    assert_eq!(original.packet.receipt.instant, origin);
+    assert_eq!(original.frames, 80);
+
+    // A newer accepted packet must not relabel the remainder of selected PCM.
+    put(&mut playout, 1020, 20, &codec.decoder);
+    assert_ne!(playout.accepted_original(), Some(original.packet));
+    let later = origin + Duration::from_millis(20);
+    assert_eq!(
+        playout
+            .poll_with_codec(later, &mut [0.0; 80], Some(&mut codec.decoder))
+            .unwrap(),
+        IaxPeerEvent::Audio(80)
+    );
+    assert_eq!(playout.radio_rendered(), Some(original));
+    for insertion in [false, true] {
+        fixture.gap(0, normalized + 160, 80, insertion);
+        assert!(matches!(
+            playout
+                .poll_with_codec(later, &mut [0.0; 80], Some(&mut codec.decoder))
+                .unwrap(),
+            IaxPeerEvent::Audio(_) | IaxPeerEvent::Gap(_)
+        ));
+        assert!(
+            playout.radio_rendered().is_none(),
+            "concealment is not original"
+        );
+    }
+}
+
+#[test]
+fn native_reset_replay_stays_untagged_but_next_keyed_epoch_can_render_original() {
+    let fixture = Fixture::new();
+    let origin = Instant::now();
+    let mut playout = Playout::new(
+        unsafe { Jitter::new(fixture.descriptor()) }.unwrap(),
+        origin,
+    );
+    playout.enable_radio_rendered();
+    let ingest = |playout: &mut Playout, timestamp, serial, at| {
+        playout
+            .put_received_observed(
+                MediaPosition::Iax {
+                    timestamp,
+                    mini: false,
+                },
+                at,
+                &[0x80; 160],
+                None,
+                None,
+                Some((Receipt { instant: at }, serial, true)),
+            )
+            .unwrap();
+        fixture.packet(
+            0,
+            (0x1_0000_0000 + u64::from(timestamp)) * 8,
+            &[0x80; 160],
+            0,
+        );
+    };
+    ingest(&mut playout, 1000, 0, origin);
+    assert_eq!(
+        playout.poll(origin, &mut [0.0; 160]).unwrap(),
+        IaxPeerEvent::Audio(160)
+    );
+    assert_eq!(playout.radio_rendered().unwrap().packet.unkey_serial, 0);
+    playout.unkey();
+    assert_eq!(
+        playout.poll(origin, &mut []).unwrap(),
+        IaxPeerEvent::RadioUnkey
+    );
+    assert_eq!(fixture.resets(), 1);
+
+    assert!(playout.key(1020).unwrap());
+    let later = origin + Duration::from_millis(50);
+    // The newly empty backend accepts this same old coordinate again. Legacy
+    // media semantics stay intact; it cannot qualify the authoritative epoch.
+    ingest(&mut playout, 1000, 1, later);
+    assert_eq!(
+        playout.poll(later, &mut [0.0; 160]).unwrap(),
+        IaxPeerEvent::Audio(160)
+    );
+    assert!(playout.radio_rendered().is_none());
+    ingest(&mut playout, 1020, 1, later);
+    assert_eq!(
+        playout.poll(later, &mut [0.0; 160]).unwrap(),
+        IaxPeerEvent::Audio(160)
+    );
+    let resumed = playout.radio_rendered().unwrap();
+    assert_eq!(resumed.packet.position, 0x1_0000_0000 + 1020);
+    assert_eq!(resumed.packet.unkey_serial, 1);
+    assert_eq!(resumed.packet.receipt.instant, later);
+    assert_eq!(resumed.frames, 160);
+
+    playout.unkey();
+    ingest(&mut playout, 1040, 2, later);
+    assert_eq!(
+        playout.poll(later, &mut [0.0; 160]).unwrap(),
+        IaxPeerEvent::Audio(160),
+        "legacy queued ending media still drains"
+    );
+    assert!(playout.radio_rendered().is_none());
 }
 
 fn provider_decoder(

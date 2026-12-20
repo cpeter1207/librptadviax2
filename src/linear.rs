@@ -7,6 +7,7 @@ use crate::{
         stream::Stream,
     },
     information_elements::InformationElement,
+    playout::AcceptedOriginal,
     source_time::Span,
 };
 use std::time::Instant;
@@ -196,12 +197,17 @@ impl Media {
         self.bridge.as_ref().is_some_and(|bridge| bridge.1.ready())
     }
 
-    pub(crate) fn receive_audio(&mut self, decoded: &[f32], span: Span) {
+    pub(crate) fn receive_audio(
+        &mut self,
+        decoded: &[f32],
+        span: Span,
+        radio: Option<AcceptedOriginal>,
+    ) {
         self.bridge
             .as_mut()
             .expect("low-rate bridge")
             .1
-            .audio(decoded, span);
+            .audio(decoded, span, radio);
     }
 
     pub(crate) fn receive_gap(&mut self, count: usize) {
@@ -211,11 +217,11 @@ impl Media {
     pub(crate) fn pull_receive(
         &mut self,
         output: &mut [f32],
-    ) -> Result<Option<(IaxPeerEvent, Span)>, DialError> {
+    ) -> Result<Option<(IaxPeerEvent, Span, Option<AcceptedOriginal>)>, DialError> {
         let receive = &mut self.bridge.as_mut().expect("low-rate bridge").1;
         Ok(receive
             .pull(output)?
-            .map(|event| (event, receive.span.clone())))
+            .map(|event| (event, receive.span.clone(), receive.radio)))
     }
 
     pub(crate) fn reset_receive(&mut self) {

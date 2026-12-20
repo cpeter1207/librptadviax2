@@ -445,6 +445,7 @@ fn exercise_registered_dial(policy: Option<[u32; 3]>) {
         unsafe { peer.configure_jitter(jitter.descriptor()) }.unwrap();
         assert_eq!(jitter.policy(), (160, 320, 800, 160));
     }
+    crate::client_tests::assert_radio_rendering_unavailable(&mut peer);
     assert_eq!(
         peer.send_prepared_audio(&[], 0, 0).unwrap(),
         crate::client::MediaSend::Accepted

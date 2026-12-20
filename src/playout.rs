@@ -16,12 +16,33 @@ pub(crate) enum MediaPosition {
     Linear(u32),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AcceptedOriginal {
+    pub position: u64,
+    pub receipt: Receipt,
+    pub unkey_serial: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RenderedOriginal {
+    pub packet: AcceptedOriginal,
+    pub frames: usize,
+}
+
+struct PacketAnchor {
+    timestamp: u64,
+    span: Span,
+    radio: Option<AcceptedOriginal>,
+}
+
 /// One connection's exclusive packet-release state; no PCM queue or PLC lives here.
 pub(crate) struct Playout {
     jitter: Jitter,
     origin: Instant,
     highest_ms: Option<u64>,
     highest_sample: Option<u64>,
+    accepted_frontier: Option<u64>,
+    accepted_original: Option<AcceptedOriginal>,
     source_origin: Option<u64>,
     encoded: [u8; MAX_PAYLOAD],
     pending: Option<Decision>,
@@ -39,9 +60,12 @@ pub(crate) struct Playout {
     next_key: Option<u32>,
     completed: Observation,
     release_deadline: Option<Instant>,
-    anchors: VecDeque<(u64, Span)>,
+    anchors: VecDeque<PacketAnchor>,
     pending_span: Span,
     last_span: Span,
+    radio_rendered_enabled: bool,
+    pending_radio: Option<AcceptedOriginal>,
+    last_radio: Option<RenderedOriginal>,
 }
 
 impl Playout {
@@ -93,6 +117,8 @@ impl Playout {
             origin,
             highest_ms: None,
             highest_sample: None,
+            accepted_frontier: None,
+            accepted_original: None,
             source_origin: None,
             encoded: [0; MAX_PAYLOAD],
             pending: None,
@@ -113,6 +139,9 @@ impl Playout {
             anchors: VecDeque::new(),
             pending_span: Span::default(),
             last_span: Span::default(),
+            radio_rendered_enabled: false,
+            pending_radio: None,
+            last_radio: None,
         }
     }
     #[cfg(test)]
@@ -142,6 +171,7 @@ impl Playout {
             None,
         )
     }
+    #[cfg(test)]
     pub(crate) fn put_received(
         &mut self,
         position: MediaPosition,
@@ -149,6 +179,18 @@ impl Playout {
         payload: &[u8],
         decoder: Option<&Decoder>,
         receipt: Option<Receipt>,
+    ) -> Result<(), DialError> {
+        self.put_received_observed(position, arrived_at, payload, decoder, receipt, None)
+    }
+
+    pub(crate) fn put_received_observed(
+        &mut self,
+        position: MediaPosition,
+        arrived_at: Instant,
+        payload: &[u8],
+        decoder: Option<&Decoder>,
+        receipt: Option<Receipt>,
+        original: Option<(Receipt, u64, bool)>,
     ) -> Result<(), DialError> {
         let span = match decoder {
             Some(decoder) => match decoder.inspect(payload) {
@@ -163,9 +205,15 @@ impl Playout {
         // qualification remains the controller's responsibility.
         self.active = true;
         self.expire_quiet(arrived_at)?;
-        let timestamp = match position {
-            MediaPosition::Iax { timestamp, mini } => self.standard_position(timestamp, mini),
-            MediaPosition::Linear(sample) => self.unwrap_sample(sample),
+        let (timestamp, source_position) = match position {
+            MediaPosition::Iax { timestamp, mini } => (
+                self.standard_position(timestamp, mini),
+                Self::unwrap_against(self.accepted_frontier, timestamp, mini),
+            ),
+            MediaPosition::Linear(sample) => (
+                self.unwrap_sample(sample),
+                Self::unwrap_sample_against(self.accepted_frontier, sample),
+            ),
         };
         let arrival_ns = self.ns(arrived_at);
         let admission = self
@@ -173,19 +221,82 @@ impl Playout {
             .put(timestamp, span, arrival_ns, payload)
             .map_err(|_| DialError::Jitter)?;
         if admission == Admission::Accepted {
-            if let Some(receipt) = receipt {
-                // The composed jitter contract has64 slots. Missing provenance
-                // never becomes a guessed birth if its own bounded metadata fills.
-                if self.anchors.len() == 64 {
-                    return Err(DialError::Jitter);
-                }
-                self.anchors
-                    .push_back((timestamp, Span::new(Some(receipt))));
+            // Preserve the old timed-path capacity error. Opt-in radio
+            // metadata alone must not change ordinary audio on saturation.
+            if receipt.is_some() && self.anchors.len() == 64 {
+                return Err(DialError::Jitter);
             }
+            let mut radio = None;
             self.tail_end = Some(self.tail_end.unwrap_or(0).max(timestamp + u64::from(span)));
+            // Legacy unwrap/retained jitter state can move on rejected packets
+            // and clear after quiet. Preserve a separate accepted frontier.
+            if self
+                .accepted_frontier
+                .is_none_or(|prior| source_position > prior)
+            {
+                self.accepted_frontier = Some(source_position);
+                let original = original.filter(|(receipt, _, _)| {
+                    self.accepted_original
+                        .is_none_or(|prior| receipt.instant >= prior.receipt.instant)
+                });
+                if let Some((receipt, unkey_serial, keyed_at_admission)) = original {
+                    let accepted = AcceptedOriginal {
+                        position: source_position,
+                        receipt,
+                        unkey_serial,
+                    };
+                    self.accepted_original = Some(accepted);
+                    if self.radio_rendered_enabled && keyed_at_admission && !self.ending {
+                        radio = Some(accepted);
+                    }
+                }
+            }
+            if (receipt.is_some() || radio.is_some()) && self.anchors.len() < 64 {
+                self.anchors.push_back(PacketAnchor {
+                    timestamp,
+                    span: Span::new(receipt),
+                    radio,
+                });
+            }
         }
         Ok(())
     }
+
+    pub(crate) fn enable_radio_rendered(&mut self) {
+        self.radio_rendered_enabled = true;
+    }
+
+    pub(crate) fn clear_radio_rendered(&mut self) {
+        self.last_radio = None;
+    }
+
+    pub(crate) fn radio_rendered(&self) -> Option<RenderedOriginal> {
+        self.last_radio
+    }
+
+    pub(crate) fn set_bridged_rendered(
+        &mut self,
+        event: IaxPeerEvent,
+        radio: Option<AcceptedOriginal>,
+    ) {
+        self.last_radio = match (event, radio) {
+            (IaxPeerEvent::Audio(frames), Some(packet)) if frames != 0 => {
+                Some(RenderedOriginal { packet, frames })
+            }
+            _ => None,
+        };
+    }
+
+    fn record_radio_rendered(&mut self, frames: usize) {
+        if let Some(packet) = self.pending_radio.filter(|_| frames != 0) {
+            self.last_radio = Some(RenderedOriginal { packet, frames });
+        }
+    }
+
+    pub(crate) fn accepted_original(&self) -> Option<AcceptedOriginal> {
+        self.accepted_original
+    }
+
     #[cfg(test)]
     pub(crate) fn poll(
         &mut self,
@@ -202,6 +313,7 @@ impl Playout {
     ) -> Result<IaxPeerEvent, DialError> {
         self.release_deadline = None;
         self.last_span = Span::default();
+        self.last_radio = None;
         if self.pending.is_some() {
             return self.decode_pending(now, pcm, decoder);
         }
@@ -257,17 +369,21 @@ impl Playout {
                 }
                 // The neutral ABI returns the actual packet timestamp. Its
                 // signed offset is only a playout-prefix/overlap correction.
-                self.pending_span = self
+                let anchor = self
                     .anchors
                     .iter()
-                    .position(|(start, _)| *start == decision.timestamp)
-                    .and_then(|index| self.anchors.remove(index))
-                    .map_or_else(Span::default, |(_, span)| span);
+                    .position(|anchor| anchor.timestamp == decision.timestamp)
+                    .and_then(|index| self.anchors.remove(index));
+                (self.pending_span, self.pending_radio) = anchor.map_or_else(
+                    || (Span::default(), None),
+                    |anchor| (anchor.span, anchor.radio),
+                );
                 self.pending_prefix = decision.start_offset.max(0) as u32;
                 self.pending = Some(decision);
                 self.decode_pending(now, pcm, decoder)
             }
             Kind::Missing | Kind::Insertion => {
+                self.pending_radio = None;
                 if self.ending && self.tail_end.is_some_and(|end| decision.timestamp >= end) {
                     return self.finish();
                 }
@@ -318,17 +434,20 @@ impl Playout {
 
     /// Keep the nearest full/mini epoch while reordered packets cannot rewind the reference.
     fn unwrap_ms(&mut self, timestamp: u32, mini: bool) -> u64 {
+        let candidate = Self::unwrap_against(self.highest_ms, timestamp, mini);
+        self.highest_ms = Some(self.highest_ms.unwrap_or(candidate).max(candidate));
+        candidate
+    }
+
+    fn unwrap_against(reference: Option<u64>, timestamp: u32, mini: bool) -> u64 {
         let period = if mini { 1u64 << 16 } else { 1u64 << 32 };
-        let reference = self
-            .highest_ms
-            .unwrap_or((1u64 << 32) + u64::from(timestamp));
+        let reference = reference.unwrap_or((1u64 << 32) + u64::from(timestamp));
         let mut candidate = (reference & !(period - 1)) | (u64::from(timestamp) & (period - 1));
         if candidate + period / 2 < reference {
             candidate += period;
         } else if candidate > reference + period / 2 {
             candidate -= period;
         }
-        self.highest_ms = Some(reference.max(candidate));
         candidate
     }
 
@@ -347,13 +466,15 @@ impl Playout {
     }
 
     fn unwrap_sample(&mut self, sample: u32) -> u64 {
-        let prior = self
-            .highest_sample
-            .unwrap_or((1u64 << 32) + u64::from(sample));
-        let delta = i64::from(sample.wrapping_sub(prior as u32) as i32);
-        let unwrapped = prior.saturating_add_signed(delta);
-        self.highest_sample = Some(prior.max(unwrapped));
+        let unwrapped = Self::unwrap_sample_against(self.highest_sample, sample);
+        self.highest_sample = Some(self.highest_sample.unwrap_or(unwrapped).max(unwrapped));
         unwrapped
+    }
+
+    fn unwrap_sample_against(reference: Option<u64>, sample: u32) -> u64 {
+        let prior = reference.unwrap_or((1u64 << 32) + u64::from(sample));
+        let delta = i64::from(sample.wrapping_sub(prior as u32) as i32);
+        prior.saturating_add_signed(delta)
     }
 
     fn decode_pending(
@@ -408,6 +529,7 @@ impl Playout {
                     if self.decoded_count == 0 {
                         let count = decision.span as usize - skip;
                         let decision = self.pending.take().expect("unrecoverable media span");
+                        self.pending_radio = None;
                         self.commit(now, &decision)?;
                         return Ok(IaxPeerEvent::Gap(count));
                     }
@@ -420,6 +542,7 @@ impl Playout {
                 self.decoded_position += count;
                 if self.decoded_position < self.decoded_count {
                     self.last_release = Some(now);
+                    self.record_radio_rendered(count);
                     return Ok(IaxPeerEvent::Audio(count));
                 }
                 self.decoded_count = 0;
@@ -433,6 +556,8 @@ impl Playout {
         let decision = self.pending.take().expect("decoded packet");
         self.commit(now, &decision)?;
         self.last_release = Some(now);
+        self.record_radio_rendered(count);
+        self.pending_radio = None;
         Ok(IaxPeerEvent::Audio(count))
     }
 
@@ -476,7 +601,7 @@ impl Playout {
     pub(crate) fn original_deadline(&self) -> Option<Instant> {
         self.anchors
             .iter()
-            .filter_map(|(_, span)| span.receipt)
+            .filter_map(|anchor| anchor.span.receipt)
             .chain(self.pending_span.receipt)
             .map(|receipt| receipt.instant)
             .min()
@@ -484,7 +609,7 @@ impl Playout {
     pub(crate) fn retained_expired(&self, now: Instant, maximum_age: std::time::Duration) -> bool {
         self.anchors
             .iter()
-            .any(|(_, span)| span.expired_after(now, maximum_age))
+            .any(|anchor| anchor.span.expired_after(now, maximum_age))
             || self.pending_span.expired_after(now, maximum_age)
     }
     pub(crate) fn retire_media(&mut self) -> Result<(), DialError> {
@@ -501,6 +626,8 @@ impl Playout {
         self.anchors.clear();
         self.pending_span = Span::default();
         self.last_span = Span::default();
+        self.pending_radio = None;
+        self.last_radio = None;
         self.pending = None;
         self.pending_prefix = 0;
         self.decoded_count = 0;

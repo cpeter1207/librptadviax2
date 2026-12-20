@@ -1,3 +1,12 @@
+librptadviax2 (0.1.0~alpha17) unstable; urgency=medium
+
+  * Expose optional ordinary radio ingress and rendered packet observations
+    while retaining the existing client and async descriptor prefixes.
+  * Correlate original voice with explicit unkey events across jitter
+    buffering and partial output. Preserve the Rust 1.85 minimum.
+
+ -- Codex <codex@localhost>  Sun, 20 Dec 2026 16:04:28 -0600
+
 librptadviax2 (0.1.0~alpha16) unstable; urgency=medium
 
   * Add optional ordered IAX2 codec catalogs and numeric peer overrides.

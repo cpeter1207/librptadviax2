@@ -10,7 +10,9 @@ override_dh_auto_build:
 	$(MAKE) PACKAGE_VERSION=$(subst ~,-,$(DEB_VERSION_UPSTREAM)) all
 
 override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 	$(MAKE) PACKAGE_VERSION=$(subst ~,-,$(DEB_VERSION_UPSTREAM)) test
+endif
 
 override_dh_auto_install:
 	$(MAKE) PACKAGE_VERSION=$(subst ~,-,$(DEB_VERSION_UPSTREAM)) DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr \

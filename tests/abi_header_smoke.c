@@ -26,10 +26,16 @@ _Static_assert(offsetof(struct rptadv_iax2_async_descriptor_v1, peer_set_private
     24 + 11 * sizeof(void (*)(void)), "live policy must preserve the initial policy prefix");
 _Static_assert(offsetof(struct rptadv_iax2_async_descriptor_v1, peer_set_ordinary_jitter) ==
     24 + 12 * sizeof(void (*)(void)), "ordinary policy must preserve both private jitter slots");
+_Static_assert(offsetof(struct rptadv_iax2_async_descriptor_v1, peer_radio_ingress) ==
+    24 + 13 * sizeof(void (*)(void)), "ingress must preserve ordinary jitter");
+_Static_assert(offsetof(struct rptadv_iax2_async_descriptor_v1, peer_radio_rendered) ==
+    24 + 14 * sizeof(void (*)(void)), "rendered follows ingress");
 _Static_assert(sizeof(struct rptadv_iax2_async_descriptor_v1) ==
-    offsetof(struct rptadv_iax2_async_descriptor_v1, peer_set_ordinary_jitter) +
-    sizeof(((struct rptadv_iax2_async_descriptor_v1 *)0)->peer_set_ordinary_jitter),
-    "ordinary jitter slot must end the async descriptor");
+    offsetof(struct rptadv_iax2_async_descriptor_v1, peer_radio_rendered) +
+    sizeof(((struct rptadv_iax2_async_descriptor_v1 *)0)->peer_radio_rendered),
+    "rendered radio slot must end the async descriptor");
+_Static_assert(sizeof(struct rptadv_iax2_radio_ingress_v1) == 48, "ingress observation ABI");
+_Static_assert(sizeof(struct rptadv_iax2_radio_rendered_v1) == 40, "rendered observation ABI");
 _Static_assert(offsetof(struct rptadv_iax2_client_descriptor_v2, prepare_audio) ==
     24 + 9 * sizeof(void (*)(void)), "prepared codec layout differs");
 _Static_assert(offsetof(struct rptadv_iax2_client_descriptor_v2, elapsed_ms) ==
@@ -227,6 +233,8 @@ int main(int argc, char **argv)
 		async->peer_configure_private_jitter(NULL, NULL, 20, 40, 100) != -1 ||
 		!async->peer_set_private_jitter || async->peer_set_private_jitter(NULL, 20, 40, 100) != -1 ||
 		!async->peer_set_ordinary_jitter || async->peer_set_ordinary_jitter(NULL, 20, 40, 100) != -1 ||
+		!async->peer_radio_ingress || async->peer_radio_ingress(NULL, NULL) != -1 ||
+		!async->peer_radio_rendered || async->peer_radio_rendered(NULL, NULL) != -1 ||
 		async->server_enable(runtime, NULL) != -1 ||
 		async->peer_attach(runtime, NULL, NULL, NULL, &registration) != -1 || registration)
 		return 1;

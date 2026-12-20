@@ -10,6 +10,42 @@ use tokio::runtime::Runtime;
 /// Bounded serialized peer turn. Zero continues; negative stops future turns.
 pub type Step = unsafe extern "C" fn(*mut c_void) -> i32;
 
+/// Snapshot of authoritative ingress candidates, before playout effects.
+#[repr(C)]
+pub struct RadioIngressObservation {
+    /// Caller-supplied complete writable record size, at least 40.
+    pub struct_size: u32,
+    /// Record ABI one.
+    pub abi_version: u32,
+    /// Count of newly consumed linked explicit radio unkeys on this peer.
+    pub explicit_unkey_serial: u64,
+    /// Latest strictly advancing voice position in the negotiated unwrapped source units.
+    pub voice_position: u64,
+    /// Age of the original kernel receipt. u64::MAX means absent or out of range.
+    pub voice_age_ns: u64,
+    /// Explicit-unkey serial current when that voice datagram was admitted.
+    pub voice_unkey_serial: u64,
+    /// Optional suffix: accepted positive key's current unkey serial, or MAX.
+    pub key_unkey_serial: u64,
+}
+
+/// Provenance of exactly one real decoded PCM result on the ordinary owner.
+#[repr(C)]
+pub struct RadioRenderedObservation {
+    /// Complete caller-supplied writable record size, at least 40.
+    pub struct_size: u32,
+    /// Record ABI one.
+    pub abi_version: u32,
+    /// Immutable unwrapped source packet position in negotiated native units.
+    pub position: u64,
+    /// Age of that packet's genuine original receipt, MAX if unavailable.
+    pub age_ns: u64,
+    /// Explicit unkey serial current at this packet's actual wire admission.
+    pub unkey_serial: u64,
+    /// Sample count returned by the preceding ordinary poll, zero if no tag.
+    pub frames: u64,
+}
+
 /// C-compatible asynchronous scheduling capability, version 1.
 #[repr(C)]
 pub struct AsyncDescriptor {
@@ -52,6 +88,11 @@ pub struct AsyncDescriptor {
     pub peer_set_private_jitter: unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32,
     /// Optional delay update on the configured ordinary peer's exclusive owner.
     pub peer_set_ordinary_jitter: unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32,
+    /// Optional owner-only ingress observation; check the physical table size.
+    pub peer_radio_ingress: unsafe extern "C" fn(*mut c_void, *mut RadioIngressObservation) -> i32,
+    /// Optional owner-only opt-in and sample of actual rendered packet provenance.
+    pub peer_radio_rendered:
+        unsafe extern "C" fn(*mut c_void, *mut RadioRenderedObservation) -> i32,
 }
 
 static API: AsyncDescriptor = AsyncDescriptor {
@@ -71,6 +112,8 @@ static API: AsyncDescriptor = AsyncDescriptor {
     peer_configure_private_jitter,
     peer_set_private_jitter,
     peer_set_ordinary_jitter,
+    peer_radio_ingress,
+    peer_radio_rendered,
 };
 
 /// Return the immutable optional table. Retain this DSO through every detach.
@@ -300,6 +343,82 @@ unsafe extern "C" fn peer_observe(peer: *mut c_void, output: *mut IaxPeerObserva
         }
         Err(_) => -1,
     }
+}
+
+unsafe extern "C" fn peer_radio_ingress(
+    peer: *mut c_void,
+    output: *mut RadioIngressObservation,
+) -> i32 {
+    let prefix = std::mem::offset_of!(RadioIngressObservation, key_unkey_serial);
+    if output.is_null()
+        || (unsafe { output.cast::<u32>().read() } as usize) < prefix
+        || unsafe { output.cast::<u32>().add(1).read() } != 1
+    {
+        return -1;
+    }
+    let Some(peer) = (unsafe { peer.cast::<IaxPeer>().as_ref() }) else {
+        return -1;
+    };
+    let extent = if (unsafe { output.cast::<u32>().read() } as usize)
+        >= size_of::<RadioIngressObservation>()
+    {
+        size_of::<RadioIngressObservation>()
+    } else {
+        prefix
+    };
+    let (explicit_unkey_serial, key_unkey_serial, voice) = peer.radio_ingress();
+    let voice_age_ns = voice
+        .and_then(|voice| std::time::Instant::now().checked_duration_since(voice.receipt.instant))
+        .and_then(|age| u64::try_from(age.as_nanos()).ok())
+        .unwrap_or(u64::MAX);
+    let value = RadioIngressObservation {
+        struct_size: extent as u32,
+        abi_version: 1,
+        explicit_unkey_serial,
+        voice_position: voice.map_or(0, |voice| voice.position),
+        voice_age_ns,
+        voice_unkey_serial: voice.map_or(0, |voice| voice.unkey_serial),
+        key_unkey_serial: key_unkey_serial.unwrap_or(u64::MAX),
+    };
+    unsafe {
+        ptr::copy_nonoverlapping(ptr::from_ref(&value).cast::<u8>(), output.cast(), extent);
+    }
+    0
+}
+
+unsafe extern "C" fn peer_radio_rendered(
+    peer: *mut c_void,
+    output: *mut RadioRenderedObservation,
+) -> i32 {
+    if output.is_null()
+        || unsafe { output.cast::<u32>().read() } < size_of::<RadioRenderedObservation>() as u32
+        || unsafe { output.cast::<u32>().add(1).read() } != 1
+    {
+        return -1;
+    }
+    let Some(peer) = (unsafe { peer.cast::<IaxPeer>().as_mut() }) else {
+        return -1;
+    };
+    let Ok(rendered) = peer.observe_radio_rendered() else {
+        return -1;
+    };
+    let age_ns = rendered
+        .and_then(|value| {
+            std::time::Instant::now().checked_duration_since(value.packet.receipt.instant)
+        })
+        .and_then(|age| u64::try_from(age.as_nanos()).ok())
+        .unwrap_or(u64::MAX);
+    unsafe {
+        output.write(RadioRenderedObservation {
+            struct_size: size_of::<RadioRenderedObservation>() as u32,
+            abi_version: 1,
+            position: rendered.map_or(0, |value| value.packet.position),
+            age_ns,
+            unkey_serial: rendered.map_or(0, |value| value.packet.unkey_serial),
+            frames: rendered.map_or(0, |value| value.frames as u64),
+        });
+    }
+    0
 }
 
 #[cfg(test)]
