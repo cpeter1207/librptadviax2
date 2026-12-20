@@ -415,7 +415,7 @@ unsafe extern "C" fn peer_radio_rendered(
             position: rendered.map_or(0, |value| value.packet.position),
             age_ns,
             unkey_serial: rendered.map_or(0, |value| value.packet.unkey_serial),
-            frames: rendered.map_or(0, |value| value.frames as u64),
+            frames: rendered.map_or(0, |value| value.frames.get() as u64),
         });
     }
     0

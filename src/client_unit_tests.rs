@@ -837,6 +837,7 @@ fn low_linear_peer_reports_host_sized_gaps_without_writing_samples() {
     let mut peer = linked_peer("127.0.0.1:4567".parse().unwrap());
     peer.compose_linear(&linear_catalog(), 4000).unwrap();
     unsafe { peer.configure_jitter(fixture.descriptor()) }.unwrap();
+    assert!(peer.observe_radio_rendered().unwrap().is_none());
     let mut pcm = [42.0; 160];
     assert_eq!(
         peer.release_voice(
@@ -861,6 +862,7 @@ fn low_linear_peer_reports_host_sized_gaps_without_writing_samples() {
         super::IaxPeerEvent::Gap(40)
     );
     assert_eq!(pcm, [42.0; 160]);
+    assert!(peer.observe_radio_rendered().unwrap().is_none());
 }
 
 #[test]

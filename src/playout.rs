@@ -9,7 +9,7 @@ use crate::{
     },
     jitter::{Admission, Decision, Jitter, Kind, MAX_PAYLOAD, Observation},
 };
-use std::{collections::VecDeque, time::Instant};
+use std::{collections::VecDeque, num::NonZeroUsize, time::Instant};
 
 pub(crate) enum MediaPosition {
     Iax { timestamp: u32, mini: bool },
@@ -26,11 +26,20 @@ pub(crate) struct AcceptedOriginal {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RenderedOriginal {
     pub packet: AcceptedOriginal,
-    pub frames: usize,
+    pub frames: NonZeroUsize,
+}
+
+impl RenderedOriginal {
+    fn audio(packet: Option<AcceptedOriginal>, frames: usize) -> Option<Self> {
+        packet
+            .zip(NonZeroUsize::new(frames))
+            .map(|(packet, frames)| Self { packet, frames })
+    }
 }
 
 struct PacketAnchor {
     timestamp: u64,
+    end: u64,
     span: Span,
     radio: Option<AcceptedOriginal>,
 }
@@ -42,6 +51,7 @@ pub(crate) struct Playout {
     highest_ms: Option<u64>,
     highest_sample: Option<u64>,
     accepted_frontier: Option<u64>,
+    accepted_key_ms: Option<u64>,
     accepted_original: Option<AcceptedOriginal>,
     source_origin: Option<u64>,
     encoded: [u8; MAX_PAYLOAD],
@@ -118,6 +128,7 @@ impl Playout {
             highest_ms: None,
             highest_sample: None,
             accepted_frontier: None,
+            accepted_key_ms: None,
             accepted_original: None,
             source_origin: None,
             encoded: [0; MAX_PAYLOAD],
@@ -208,7 +219,7 @@ impl Playout {
         let (timestamp, source_position) = match position {
             MediaPosition::Iax { timestamp, mini } => (
                 self.standard_position(timestamp, mini),
-                Self::unwrap_against(self.accepted_frontier, timestamp, mini),
+                self.radio_position(timestamp, mini),
             ),
             MediaPosition::Linear(sample) => (
                 self.unwrap_sample(sample),
@@ -227,7 +238,8 @@ impl Playout {
                 return Err(DialError::Jitter);
             }
             let mut radio = None;
-            self.tail_end = Some(self.tail_end.unwrap_or(0).max(timestamp + u64::from(span)));
+            let end = timestamp + u64::from(span);
+            self.tail_end = Some(self.tail_end.unwrap_or(0).max(end));
             // Legacy unwrap/retained jitter state can move on rejected packets
             // and clear after quiet. Preserve a separate accepted frontier.
             if self
@@ -254,6 +266,7 @@ impl Playout {
             if (receipt.is_some() || radio.is_some()) && self.anchors.len() < 64 {
                 self.anchors.push_back(PacketAnchor {
                     timestamp,
+                    end,
                     span: Span::new(receipt),
                     radio,
                 });
@@ -279,18 +292,10 @@ impl Playout {
         event: IaxPeerEvent,
         radio: Option<AcceptedOriginal>,
     ) {
-        self.last_radio = match (event, radio) {
-            (IaxPeerEvent::Audio(frames), Some(packet)) if frames != 0 => {
-                Some(RenderedOriginal { packet, frames })
-            }
+        self.last_radio = match event {
+            IaxPeerEvent::Audio(frames) => RenderedOriginal::audio(radio, frames),
             _ => None,
         };
-    }
-
-    fn record_radio_rendered(&mut self, frames: usize) {
-        if let Some(packet) = self.pending_radio.filter(|_| frames != 0) {
-            self.last_radio = Some(RenderedOriginal { packet, frames });
-        }
     }
 
     pub(crate) fn accepted_original(&self) -> Option<AcceptedOriginal> {
@@ -400,6 +405,11 @@ impl Playout {
         // Voice may have arrived ahead of this reliable key. Only completed
         // unkey resets the previous epoch, never the key closing a sequence hole.
         self.unwrap_ms(timestamp, false);
+        // A full KEY can disambiguate a Mini after more than half its 16-bit
+        // clock period. It provides a time reference only, never a voice receipt.
+        let reference = self.accepted_key_ms.max(self.accepted_frontier);
+        let key = Self::unwrap_against(reference, timestamp, false);
+        self.accepted_key_ms = self.accepted_key_ms.max(Some(key));
         self.active = true;
         Ok(true)
     }
@@ -437,6 +447,19 @@ impl Playout {
         let candidate = Self::unwrap_against(self.highest_ms, timestamp, mini);
         self.highest_ms = Some(self.highest_ms.unwrap_or(candidate).max(candidate));
         candidate
+    }
+
+    fn radio_position(&self, timestamp: u32, mini: bool) -> u64 {
+        let reference = self.accepted_key_ms.max(self.accepted_frontier);
+        let position = Self::unwrap_against(reference, timestamp, mini);
+        // Ordinary senders establish each 16-bit epoch with a full frame.
+        // A delayed Mini alone cannot promote itself into the next epoch.
+        // Keep this constraint independent of the jitter owner's unwrap.
+        if mini && reference.is_some_and(|prior| position >> 16 > prior >> 16) {
+            position - (1 << 16)
+        } else {
+            position
+        }
     }
 
     fn unwrap_against(reference: Option<u64>, timestamp: u32, mini: bool) -> u64 {
@@ -542,7 +565,7 @@ impl Playout {
                 self.decoded_position += count;
                 if self.decoded_position < self.decoded_count {
                     self.last_release = Some(now);
-                    self.record_radio_rendered(count);
+                    self.last_radio = RenderedOriginal::audio(self.pending_radio, count);
                     return Ok(IaxPeerEvent::Audio(count));
                 }
                 self.decoded_count = 0;
@@ -556,7 +579,7 @@ impl Playout {
         let decision = self.pending.take().expect("decoded packet");
         self.commit(now, &decision)?;
         self.last_release = Some(now);
-        self.record_radio_rendered(count);
+        self.last_radio = RenderedOriginal::audio(self.pending_radio, count);
         self.pending_radio = None;
         Ok(IaxPeerEvent::Audio(count))
     }
@@ -592,6 +615,13 @@ impl Playout {
             + media_span
             + observation.skipped_span.saturating_sub(self.skipped_span);
         self.skipped_span = observation.skipped_span;
+        // The jitter owner may have discarded older packets internally. Once
+        // their entire span is behind its cursor they cannot be selected. Keep
+        // partial overlaps and all timed-owner receipts for their own policy.
+        if self.radio_rendered_enabled {
+            self.anchors
+                .retain(|anchor| anchor.span.receipt.is_some() || anchor.end > self.released_to);
+        }
         Ok(())
     }
 

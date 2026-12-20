@@ -1063,7 +1063,7 @@ fn low_rate_radio_polls_keep_the_keyed_packet_across_host_slices() {
                 assert_eq!(Some(rendered.packet), original);
                 assert_eq!(rendered.packet.position, (1_u64 << 32) + 400);
                 assert_eq!(rendered.packet.unkey_serial, 1);
-                assert_eq!(rendered.frames, frames);
+                assert_eq!(rendered.frames.get(), frames);
             }
         }
         remote.send_to(&radio(3, 13), local).unwrap();
